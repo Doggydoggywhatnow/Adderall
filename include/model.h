@@ -59,7 +59,7 @@ typedef struct {
   ad_habit *habits;
   int n_habits, cap_habits;
   ad_settings settings;
-  ad_day today;      /* the current day; days before it are sealed */
+  ad_day today;      /* the current day; days more than AD_GRACE_DAYS before it are sealed */
 } ad_model;
 
 void ad_settings_defaults(ad_settings *s);
@@ -97,7 +97,7 @@ bool ad_utf8_valid(const char *s, size_t len);
 
 typedef enum {
   AD_OK = 0,
-  AD_ERR_SEALED,        /* the day has ended */
+  AD_ERR_SEALED,        /* the day is older than the grace period */
   AD_ERR_BEFORE_START,  /* before the habit's first day */
   AD_ERR_ARCHIVED,      /* archived habits are read-only */
   AD_ERR_NO_HABIT,
@@ -106,8 +106,13 @@ typedef enum {
 
 const char *ad_result_message(ad_result r);
 
-/* Past days are sealed: once a day has ended it can't change. Today and the
- * days ahead can. This is enforced here, whatever the interface does. */
+/* Today, and the three days before it, can still be changed: a day you forgot
+ * to mark can be marked once you remember. */
+#define AD_GRACE_DAYS 3
+
+/* Past days are sealed: a day older than the grace period can't change. Today,
+ * the days just before it, and the days ahead can. This is enforced here,
+ * whatever the interface does. */
 bool ad_model_is_sealed(const ad_model *m, ad_day day);
 
 /* Set one day of one habit, applying the rules above. */

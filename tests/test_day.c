@@ -183,17 +183,32 @@ static void test_sealing(void) {
   const ad_day d0 = ad_day_from_ymd(2026, 11, 11);
   ad_model m = fresh(d0);
 
-  /* Today and the future can be filled and skipped; the past can't. */
+  /* Today, the future, and the three days before today can be filled and
+   * skipped. Anything older than that is sealed. */
   CHECK_EQ_INT(ad_model_set_day(&m, 0, d0, AD_FILLED), AD_OK);
   CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 + 1, AD_SKIPPED), AD_OK);
   CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 + 400, AD_FILLED), AD_OK);
-  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 1, AD_FILLED), AD_ERR_SEALED);
-  CHECK_EQ_INT(ad_model_toggle_fill(&m, 0, d0 - 3), AD_ERR_SEALED);
-  CHECK_EQ_INT(ad_model_toggle_skip(&m, 0, d0 - 3), AD_ERR_SEALED);
-  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0 - 1), AD_EMPTY);
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 1, AD_FILLED), AD_OK);
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 2, AD_SKIPPED), AD_OK);
+  CHECK_EQ_INT(ad_model_toggle_fill(&m, 0, d0 - 3), AD_OK);
+  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0 - 1), AD_FILLED);
+  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0 - 2), AD_SKIPPED);
+  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0 - 3), AD_FILLED);
+  CHECK(!ad_model_is_sealed(&m, d0 - AD_GRACE_DAYS));
+  CHECK(ad_model_is_sealed(&m, d0 - AD_GRACE_DAYS - 1));
+  CHECK_EQ_INT(AD_GRACE_DAYS, 3);
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 4, AD_FILLED), AD_ERR_SEALED);
+  CHECK_EQ_INT(ad_model_toggle_fill(&m, 0, d0 - 5), AD_ERR_SEALED);
+  CHECK_EQ_INT(ad_model_toggle_skip(&m, 0, d0 - 7), AD_ERR_SEALED);
+  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0 - 4), AD_EMPTY);
   CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 + 99999, AD_FILLED), AD_ERR_RANGE);
-  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 11, AD_FILLED), AD_ERR_BEFORE_START); /* before start wins? sealed too */
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 11, AD_FILLED), AD_ERR_BEFORE_START);
   CHECK_EQ_INT(ad_model_set_day(&m, 3, d0, AD_FILLED), AD_ERR_NO_HABIT);
+
+  /* The three days can be changed again and again, until they age out. */
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 3, AD_EMPTY), AD_OK);
+  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0 - 3), AD_EMPTY);
+  ad_model_set_day(&m, 0, d0 - 3, AD_FILLED);
 
   /* Toggle semantics. */
   CHECK_EQ_INT(ad_model_toggle_fill(&m, 0, d0), AD_OK); /* filled -> empty */
@@ -205,19 +220,26 @@ static void test_sealing(void) {
   ad_model_toggle_skip(&m, 0, d0); /* skipped -> empty */
   CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0), AD_EMPTY);
 
-  /* Fill tomorrow, then let the day roll over: tomorrow is today, today is sealed. */
+  /* Let the days roll over: each new day closes the oldest open one. */
   ad_model_set_day(&m, 0, d0, AD_FILLED);
   ad_model_set_day(&m, 0, d0 + 1, AD_FILLED);
   CHECK(ad_model_set_clock(&m, d0 + 1));
   CHECK_EQ_INT(m.today, d0 + 1);
-  CHECK(ad_model_is_sealed(&m, d0));
-  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0, AD_EMPTY), AD_ERR_SEALED);       /* can't un-fill yesterday */
-  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0), AD_FILLED);
+  CHECK(!ad_model_is_sealed(&m, d0));
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0, AD_EMPTY), AD_OK);               /* yesterday is still open */
+  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0), AD_EMPTY);
+  ad_model_set_day(&m, 0, d0, AD_FILLED);
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 2, AD_EMPTY), AD_OK);           /* three days before the new today */
+  CHECK(ad_model_is_sealed(&m, d0 - 3));
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 3, AD_EMPTY), AD_ERR_SEALED);   /* d0 - 3 just aged out */
+  CHECK_EQ_INT(ad_habit_get(&m.habits[0], d0 - 3), AD_FILLED);
   CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 + 1, AD_EMPTY), AD_OK);           /* the new today is open */
   CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 + 2, AD_FILLED), AD_OK);
 
-  /* A day that was never touched stays empty and sealed: no quiet rewriting. */
-  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 2, AD_FILLED), AD_ERR_SEALED);
+  /* A day that was never touched stays empty and sealed once it ages out: no quiet rewriting. */
+  CHECK(ad_model_set_clock(&m, d0 + 3));
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0 - 1, AD_FILLED), AD_ERR_SEALED);
+  CHECK_EQ_INT(ad_model_set_day(&m, 0, d0, AD_EMPTY), AD_OK);
 
   /* Archived habits are read-only. */
   m.habits[0].archived = true;
@@ -238,7 +260,8 @@ static void test_clock(void) {
   /* A trip west: the clock says an earlier date, but sealed days stay sealed. */
   CHECK(!ad_model_set_clock(&m, d0));
   CHECK_EQ_INT(m.today, d0 + 1);
-  CHECK(ad_model_is_sealed(&m, d0));
+  CHECK(!ad_model_is_sealed(&m, d0));
+  CHECK(ad_model_is_sealed(&m, d0 - 3)); /* the window never reopens: it only follows the latest day shown */
   CHECK(!ad_model_set_clock(&m, d0 + 1 - 1));
   CHECK_EQ_INT(m.today, d0 + 1);
   /* ...until the local clock catches up. */

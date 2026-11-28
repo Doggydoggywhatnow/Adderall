@@ -23,7 +23,7 @@ If you deviate from the README, update the README in the same change.
 - **Data survives upgrades:** habit data must be retained between Adderall versions. Every new version reads every older data file (all format versions ever released) with nothing lost, and writes the newest format. Never remove or change the meaning of a format line without a migration; only add. Keep a test fixture for each released format version in `tests/test_format.c`.
 - **Never lose data silently:** if the file has a line the parser can't read, report which line and leave the file alone. If the main file is damaged, fall back to the backup and tell the user.
 - **Only touch Adderall's own data folder.** Never read, write, or scan anything else on the user's device.
-- **Past days are sealed.** Once a day ends, its state can't be edited. Today and future days stay editable. Enforce this in the data layer, not just the UI.
+- **Old days are sealed.** A day more than three days before today can't be edited (`AD_GRACE_DAYS` in `include/model.h`). Today, the three days before it, and future days stay editable. This grace window was added on the `android` branch at the owner's request; `main`/`dev` still seal a day as soon as it ends. Enforce it in the data layer, not just the UI.
 - **No guilt-inducing streak counter.** Streaks only appear through the measure tool, when the user drags across cells. Never show a streak number by default, and never add flames, chains, resets, or "don't break the streak" messaging.
 - **Cells are filled one at a time by clicking each cell.** Nothing fills automatically, and dragging never fills cells; dragging is for the measure tool.
 - **The measure tool requires a mouse.** Everything else must work from the keyboard.

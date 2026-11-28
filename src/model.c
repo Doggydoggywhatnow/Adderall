@@ -204,7 +204,7 @@ bool ad_name_equal(const char *a, const char *b) {
 const char *ad_result_message(ad_result r) {
   switch (r) {
     case AD_OK: return "";
-    case AD_ERR_SEALED: return "That day is over, so it is sealed.";
+    case AD_ERR_SEALED: return "That day is more than three days ago, so it is sealed.";
     case AD_ERR_BEFORE_START: return "That is before the habit started.";
     case AD_ERR_ARCHIVED: return "Archived habits can't be changed. Restore it first.";
     case AD_ERR_NO_HABIT: return "There is no such habit.";
@@ -213,7 +213,7 @@ const char *ad_result_message(ad_result r) {
   return "";
 }
 
-bool ad_model_is_sealed(const ad_model *m, ad_day day) { return day < m->today; }
+bool ad_model_is_sealed(const ad_model *m, ad_day day) { return day < m->today - AD_GRACE_DAYS; }
 
 ad_result ad_model_set_day(ad_model *m, int habit, ad_day day, ad_state s) {
   if (habit < 0 || habit >= m->n_habits) return AD_ERR_NO_HABIT;
