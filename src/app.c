@@ -13,8 +13,13 @@
 #include "measure.h"
 #include "model.h"
 #include "store.h"
+#include "touch.h"
 #include "tz.h"
 #include "ui.h"
+
+#ifdef __ANDROID__
+#include "android.h"
+#endif
 
 typedef enum { SCREEN_BOARD, SCREEN_FATAL, SCREEN_FIRST } Screen;
 
@@ -90,6 +95,7 @@ typedef struct {
   bool capture_add;
   char set_msg[200];
   uint32_t font_event;  /* posted by the file chooser */
+  uint32_t export_event; /* posted by the "save a copy" chooser (Android) */
 
   /* the time zone map */
   bool map_open;
@@ -113,6 +119,14 @@ typedef struct {
   /* first launch */
   char first_name[AD_NAME_MAX_BYTES + 8];
   ad_layout first_layout;
+
+  /* fingers (phones): touch.c turns them into clicks, measuring and scrolling */
+  bool use_fingers;
+  ad_touch touch;
+  char tip1[96], tip2[32]; /* a tooltip that stays a moment after a tap, since a finger can't hover */
+  float tip_x, tip_y;
+  Uint64 tip_until;
+  float first_h;        /* height of the welcome panel, from the last frame */
 } App;
 
 #define SCROLL_ANIM_MS 170
@@ -127,6 +141,16 @@ static bool file_exists(const char *path) {
 /* Bundled files live in a "data" folder next to the program; when running
  * straight out of a build tree we fall back to the source tree's copy. */
 static bool resource_path(const char *rel, char *out, size_t cap) {
+#ifdef __ANDROID__
+  /* The bundled files travel inside the APK; android.c unpacks them once into
+   * the app's own private folder, where the rest of the program can open them. */
+  static char root[AD_PATH_MAX];
+  static int state; /* 0 not tried, 1 ready, -1 failed */
+  if (state == 0) state = android_resource_root(root, sizeof root) ? 1 : -1;
+  if (state < 0) return false;
+  SDL_snprintf(out, cap, "%sdata/%s", root, rel);
+  return file_exists(out);
+#endif
   const char *base = SDL_GetBasePath();
   if (base) {
     SDL_snprintf(out, cap, "%sdata/%s", base, rel);
@@ -138,6 +162,10 @@ static bool resource_path(const char *rel, char *out, size_t cap) {
 #endif
   return false;
 }
+
+#ifdef __ANDROID__
+static void export_data(App *a);
+#endif
 
 /* ---- time ---------------------------------------------------------------- */
 
@@ -320,7 +348,7 @@ static float corner_bar_h(const App *a) { return 64 * a->g.scale; }
 static void layout_view(App *a) {
   gfx *g = &a->g;
   int w, h;
-  SDL_GetWindowSizeInPixels(a->win, &w, &h);
+  gfx_view_size(&a->g, &w, &h);
   const float margin = 28 * g->scale;
   ad_view *v = &a->view;
   int bh[AD_MAX_BOARD];
@@ -346,7 +374,7 @@ static void layout_view(App *a) {
 }
 
 static void click_cell(App *a, int habit, ad_day day, bool left) {
-  /* Sealed days simply ignore the click (the data layer refuses it anyway). */
+  /* Sealed days (older than three days ago) simply ignore the click (the data layer refuses it anyway). */
   const ad_result r = left ? ad_model_toggle_fill(&a->model, habit, day) : ad_model_toggle_skip(&a->model, habit, day);
   if (r == AD_OK) commit(a);
 }
@@ -381,12 +409,17 @@ static void draw_measure_tooltip(App *a, const ad_measure m) {
   }
   const float bw = w + 2 * pad, bh = lh * n + 2 * pad;
   int W, H;
-  SDL_GetWindowSizeInPixels(a->win, &W, &H);
+  gfx_view_size(&a->g, &W, &H);
   /* up and to the right of the pointer, so the cells being measured stay visible */
   float x = u->mx + 18 * g->scale, y = u->my - bh - 14 * g->scale;
-  if (x + bw > W - 4) x = u->mx - bw - 18 * g->scale;
+  if (u->touch) {
+    /* a finger covers what is under it, so the numbers sit well above it */
+    x = u->mx - bw * 0.5f;
+    y = u->my - bh - 64 * g->scale;
+  }
+  if (x + bw > W - 4) x = u->touch ? W - bw - 4 : u->mx - bw - 18 * g->scale;
   if (x < 4) x = 4;
-  if (y < 4) y = u->my + 22 * g->scale;
+  if (y < 4) y = u->my + (u->touch ? 70 : 22) * g->scale;
   if (y + bh > H - 4) y = H - bh - 4;
   gfx_fill_rect(g, g->theme.bg, x, y, bw, bh);
   gfx_stroke_rect(g, g->theme.fg, x, y, bw, bh, fmaxf(1.0f, u->line * 1.5f));
@@ -416,6 +449,13 @@ static void board_frame(App *a) {
     const float step = v->pitch * 1.5f;
     if (v->layout == AD_LAYOUT_HORIZONTAL) v->scroll += (u->wheel_x != 0 ? u->wheel_x : -u->wheel_y) * step;
     else v->scroll += -u->wheel_y * step;
+    ad_view_update(v);
+  }
+  /* a finger dragging the dates or the symbols, or two fingers anywhere */
+  if (live && (u->pan_x != 0 || u->pan_y != 0) && ad_rect_has((ad_rect){v->x, v->y, v->w, v->h}, u->mx, u->my) &&
+      !ad_rect_has(a->banner_rect, u->mx, u->my)) {
+    scroll_cancel(a);
+    v->scroll -= v->layout == AD_LAYOUT_HORIZONTAL ? u->pan_x : u->pan_y;
     ad_view_update(v);
   }
 
@@ -455,7 +495,14 @@ static void board_frame(App *a) {
         a->drag_b = hd < st ? st : hd;
         if (a->drag_b != a->drag_a) a->dragged = true;
       }
-      const bool released = a->drag_button == SDL_BUTTON_LEFT ? u->lrelease : u->rrelease;
+      /* A finger can't right-click: holding it still on a cell skips the day instead. */
+      if (u->touch && a->use_fingers && !a->dragged && a->drag_button == SDL_BUTTON_LEFT && ad_touch_active(&a->touch) &&
+          ad_touch_held_ms(&a->touch, SDL_GetTicks()) >= AD_TOUCH_LONG_PRESS_MS) {
+        click_cell(a, bh[a->drag_row], a->drag_a, false);
+        ad_touch_consume(&a->touch);
+        a->drag_active = false;
+      }
+      const bool released = a->drag_active && (a->drag_button == SDL_BUTTON_LEFT ? u->lrelease : u->rrelease);
       if (released) {
         if (!a->dragged) click_cell(a, bh[a->drag_row], a->drag_a, a->drag_button == SDL_BUTTON_LEFT);
         a->drag_active = false;
@@ -520,12 +567,32 @@ static void board_frame(App *a) {
   int lrow;
   if (measuring) {
     draw_measure_tooltip(a, ad_measure_range(&m->habits[bh[a->drag_row]], sel_lo, sel_hi, m->today));
-  } else if (live && u->mouse_in && ad_view_hit_label(v, u->mx, u->my, &lrow)) {
+  } else if (live && u->mouse_in && !u->touch && ad_view_hit_label(v, u->mx, u->my, &lrow)) {
     ui_tooltip(u, m->habits[bh[lrow]].name, NULL, u->mx, u->my);
-  } else if (hover_cell && !a->drag_active) {
+  } else if (hover_cell && !a->drag_active && !u->touch) {
     char buf[64];
     format_long_date(hover_day, buf, sizeof buf);
     ui_tooltip(u, buf, hover_day == m->today ? "Today" : NULL, u->mx, u->my);
+  }
+
+  /* A finger can't hover: a tap on a symbol or a cell shows its tooltip for a moment instead. */
+  if (live && u->touch && u->lrelease && !a->dragged) {
+    int trow;
+    ad_day tday;
+    if (ad_view_hit_label(v, u->mx, u->my, &trow)) {
+      SDL_strlcpy(a->tip1, m->habits[bh[trow]].name, sizeof a->tip1);
+      a->tip2[0] = 0;
+      a->tip_until = SDL_GetTicks() + 2500;
+    } else if (ad_view_hit_cell(v, u->mx, u->my, &trow, &tday) && tday >= m->habits[bh[trow]].start) {
+      format_long_date(tday, a->tip1, sizeof a->tip1);
+      SDL_strlcpy(a->tip2, tday == m->today ? "Today" : "", sizeof a->tip2);
+      a->tip_until = SDL_GetTicks() + 1800;
+    }
+    a->tip_x = u->mx;
+    a->tip_y = u->my - 84 * g->scale; /* above the finger */
+  }
+  if (a->tip_until > SDL_GetTicks() && !a->drag_active) {
+    ui_tooltip(u, a->tip1, a->tip2[0] ? a->tip2 : NULL, a->tip_x, a->tip_y);
   }
 
   /* With the keyboard there is no hover, so say what the focused cell is. */
@@ -534,9 +601,9 @@ static void board_frame(App *a) {
     char date[64], line[200];
     format_long_date(a->focus_day, date, sizeof date);
     const ad_habit *h = &m->habits[bh[a->focus_row]];
-    SDL_snprintf(line, sizeof line, "%s, %s: %s%s", h->name, date, STATE[ad_habit_get(h, a->focus_day)], a->focus_day == m->today ? " (today)" : (a->focus_day < m->today ? " (sealed)" : ""));
+    SDL_snprintf(line, sizeof line, "%s, %s: %s%s", h->name, date, STATE[ad_habit_get(h, a->focus_day)], a->focus_day == m->today ? " (today)" : (ad_model_is_sealed(m, a->focus_day) ? " (sealed)" : (a->focus_day < m->today ? " (can still change)" : "")));
     int W, H;
-    SDL_GetWindowSizeInPixels(a->win, &W, &H);
+    gfx_view_size(&a->g, &W, &H);
     gfx_text_center(g, line, 0, H - corner_bar_h(a), (float)W, corner_bar_h(a), g->theme.dim);
   }
 }
@@ -595,6 +662,33 @@ static bool action_pressed(App *a, ad_action act) {
   return false;
 }
 
+/* ---- laying buttons out so they fit a narrow screen -------------------------- */
+
+/* Buttons go left to right and start a new line when the next one would not fit. */
+typedef struct {
+  float x0, y0, x, y, w, h, gap;
+} Flow;
+
+static void flow_begin(Flow *f, float x, float y, float w, float h, float gap) {
+  f->x0 = f->x = x;
+  f->y0 = f->y = y;
+  f->w = w;
+  f->h = h;
+  f->gap = gap;
+}
+
+static ad_rect flow_next(Flow *f, float bw) {
+  if (f->x > f->x0 && f->x + bw > f->x0 + f->w + 0.5f) {
+    f->x = f->x0;
+    f->y += f->h + f->gap;
+  }
+  ad_rect r = {f->x, f->y, bw, f->h};
+  f->x += bw + f->gap;
+  return r;
+}
+
+static float flow_height(const Flow *f) { return f->y - f->y0 + f->h; }
+
 /* ---- banners and the fatal screen -------------------------------------- */
 
 static void banners_frame(App *a) {
@@ -602,7 +696,7 @@ static void banners_frame(App *a) {
   gfx *g = &a->g;
   a->banner_rect = (ad_rect){0, 0, 0, 0};
   int w, h;
-  SDL_GetWindowSizeInPixels(a->win, &w, &h);
+  gfx_view_size(&a->g, &w, &h);
   const float pad = 12 * g->scale;
   const char *text = a->save_error[0] ? a->save_error : (a->notice[0] ? a->notice : NULL);
   if (!text) return;
@@ -639,17 +733,15 @@ static float back_row(App *a, float x, float y, float w, int *days, int which) {
   static const char *const L[6] = {"-1 day", "-1 week", "-1 month", "+1 day", "+1 week", "+1 month"};
   static const int D[6] = {1, 7, 30, -1, -7, -30};
   const float bh = roundf(34 * s);
-  float bx = x;
-  const float by = y + lh + 6 * s;
+  Flow f;
+  flow_begin(&f, x, y + lh + 6 * s, w, bh, 6 * s);
   for (int i = 0; i < 6; i++) {
-    const float bw = ui_button_width(u, L[i]) * 0.8f;
-    ad_rect r = {bx, by, bw, bh};
+    ad_rect r = flow_next(&f, ui_button_width(u, L[i]) * 0.8f);
     const int next = *days + D[i];
     const int flags = (next < 0 || next > AD_BACKFILL_MAX_DAYS) ? UI_BTN_DISABLED : 0;
     if (ui_button(u, ID_BACK_BASE + which * 8 + i, r, L[i], flags)) *days = next;
-    bx += bw + 6 * s;
   }
-  return lh + 6 * s + bh;
+  return lh + 6 * s + flow_height(&f);
 }
 
 /* Begin setting up a habit with past days: show its first day and its row. */
@@ -671,14 +763,30 @@ static void setup_bar_frame(App *a) {
   ui_state *u = &a->ui;
   gfx *g = &a->g;
   int W, H;
-  SDL_GetWindowSizeInPixels(a->win, &W, &H);
+  gfx_view_size(&a->g, &W, &H);
   const float s = g->scale;
   const char *name = "";
   for (int i = 0; i < a->model.n_habits; i++)
     if (a->model.habits[i].setup) name = a->model.habits[i].name;
   char text[200];
-  SDL_snprintf(text, sizeof text, "Filling in the past for \"%s\": click the days you did it, right-click the ones you skipped. Today and later work as always. Press Done and the past is sealed.", name);
+  SDL_snprintf(text, sizeof text, "Filling in the past for \"%s\": click the days you did it, right-click the ones you skipped. Today and later work as always. Press Done and days older than three days ago are sealed.", name);
   const float bw = ui_button_width(u, "Done");
+  const bool narrow = W < 720 * s;
+  if (narrow) {
+    /* a phone: the sentence across the width, the button under it, all above the two corner buttons */
+    const float pwid = W - 16 * s, tw = pwid - 24 * s;
+    const float th = ui_wrapped_text(u, text, 0, 0, tw, g->theme.fg, false);
+    const float ph = 8 * s + th + 8 * s + 36 * s + 8 * s;
+    ad_rect r = {8 * s, H - corner_bar_h(a) - ph - 2 * s, pwid, ph};
+    ui_panel(u, r);
+    ui_wrapped_text(u, text, r.x + 12 * s, r.y + 8 * s, tw, g->theme.fg, true);
+    ad_rect b = {r.x + r.w - 12 * s - bw, r.y + 8 * s + th + 8 * s, bw, 36 * s};
+    if (ui_button(u, ID_SETUP_DONE, b, "Done", UI_BTN_PRIMARY)) {
+      ad_model_finish_setup(&a->model);
+      commit(a);
+    }
+    return;
+  }
   const float avail = W - 2 * (170 * s) - bw - 24 * s;
   const float tw = fmaxf(avail, 160 * s);
   const float th = ui_wrapped_text(u, text, 0, 0, tw, g->theme.fg, false);
@@ -760,12 +868,17 @@ static void habit_row(App *a, float x, float *y, float w, int hi, int mode, Acti
     labels[n] = "Archive"; ids[n] = id0 + 5; kinds[n++] = ACT_PROMPT_ARCHIVE;
     labels[n] = "Delete"; ids[n] = id0 + 6; kinds[n++] = -3;
   }
+  const bool narrow = w < 520 * g->scale;
+  const float nx0 = x + cell + gap * 1.5f;
   float bx = x + w;
   const float bh = roundf(rh * 0.78f), by = cy + (rh - bh) * 0.5f;
-  for (int i = n - 1; i >= 0; i--) {
+  Flow bf; /* narrow: the buttons sit under the name, wrapping if they must */
+  flow_begin(&bf, nx0, cy + rh, x + w - nx0, bh, gap * 0.6f);
+  for (int k = 0; k < n; k++) {
+    const int i = narrow ? k : n - 1 - k;
     const float bw = ui_button_width(u, labels[i]);
-    bx -= bw;
-    ad_rect br = {bx, by, bw, bh};
+    if (!narrow) bx -= bw;
+    ad_rect br = narrow ? flow_next(&bf, bw) : (ad_rect){bx, by, bw, bh};
     int flags = UI_BTN_NORMAL;
     if (kinds[i] == ACT_RESTORE && ad_model_board_count(&a->model) >= AD_MAX_BOARD) flags = UI_BTN_DISABLED;
     if (ui_button(u, ids[i], br, labels[i], flags)) {
@@ -792,11 +905,11 @@ static void habit_row(App *a, float x, float *y, float w, int hi, int mode, Acti
         act->habit = hi;
       }
     }
-    bx -= gap * 0.6f;
+    if (!narrow) bx -= gap * 0.6f;
   }
 
   /* the name, or the field that edits it */
-  const float nx = x + cell + gap * 1.5f, nw = bx - nx - gap * 0.5f;
+  const float nx = nx0, nw = narrow ? x + w - nx : bx - nx - gap * 0.5f;
   if (renaming) {
     ad_rect fr = {nx, cy + (rh - bh) * 0.5f, nw, bh};
     const int r = ui_text_field(u, id0, fr, a->edit_buf, sizeof a->edit_buf, AD_NAME_MAX_CHARS, "Habit name");
@@ -811,13 +924,18 @@ static void habit_row(App *a, float x, float *y, float w, int hi, int mode, Acti
   } else {
     gfx_text_fit(g, h->name, nx, cy + (rh - gfx_text_height(g)) * 0.5f, nw, mode == 1 ? g->theme.dim : g->theme.fg);
   }
-  *y += rh;
+  *y += narrow ? rh + flow_height(&bf) + gap * 0.8f : rh;
 
   /* the symbol chooser opens under its row */
   if (a->edit == EDIT_SYMBOL && a->edit_habit == hi && mode == 0) {
-    const float sz = roundf(fminf(rh * 0.9f, (w - cell) / (AD_SYM_COUNT + 1)));
+    const int per = narrow ? 6 : AD_SYM_COUNT;
+    const float sz = roundf(fminf(rh * 0.9f, (w - cell) / (per + 1)));
     float sx = x + cell + gap * 1.5f;
     for (int sy = 0; sy < AD_SYM_COUNT; sy++) {
+      if (sy == per) {
+        sx = x + cell + gap * 1.5f;
+        *y += sz + gap * 0.6f;
+      }
       bool used = false;
       for (int j = 0; j < a->model.n_habits; j++)
         if (j != hi && !a->model.habits[j].archived && a->model.habits[j].symbol == (ad_symbol)sy) used = true;
@@ -924,7 +1042,7 @@ static void habit_popup_frame(App *a) {
   ui_state *u = &a->ui;
   gfx *g = &a->g;
   int W, H;
-  SDL_GetWindowSizeInPixels(a->win, &W, &H);
+  gfx_view_size(&a->g, &W, &H);
   const float s = g->scale, pad = 18 * s;
   const float margin = 28 * s;
   const float pw = fminf(W - 2 * margin, 700 * s);
@@ -957,6 +1075,7 @@ static void habit_popup_frame(App *a) {
   SDL_Rect clip = {(int)view.x + 1, (int)view.y, (int)view.w - 2, (int)view.h - 1};
   gfx_clip(g, &clip);
   if (u->mouse_in && ad_rect_has(view, u->mx, u->my) && u->wheel_y != 0) a->popup_scroll -= u->wheel_y * 48 * s;
+  if (u->mouse_in && ad_rect_has(view, u->mx, u->my) && u->pan_y != 0) a->popup_scroll -= u->pan_y;
   const float max_scroll = fmaxf(0, a->popup_content_h + pad - view.h);
   if (a->popup_scroll > max_scroll) a->popup_scroll = max_scroll;
   if (a->popup_scroll < 0) a->popup_scroll = 0;
@@ -998,8 +1117,7 @@ static void habit_popup_frame(App *a) {
     y += 10 * s;
 
     /* create */
-    gfx_text(g, "New habit. It starts today, unless you say it started earlier.", x, y, g->theme.dim);
-    y += lh + 6 * s;
+    y += ui_wrapped_text(u, "New habit. It starts today, unless you say it started earlier.", x, y, w, g->theme.dim, true) + 6 * s;
     const float fh = roundf(pop_row_h(a) * 0.8f), addw = ui_button_width(u, "Add");
     ad_rect fr = {x, y, w - addw - 8 * s, fh};
     const int fres = ui_text_field(u, ID_POP_NAME, fr, a->new_name, sizeof a->new_name, AD_NAME_MAX_CHARS, "Name, up to 40 characters");
@@ -1028,14 +1146,13 @@ static void habit_popup_frame(App *a) {
     gfx_text(g, hdr, x, y, g->theme.dim);
     y += lh + 6 * s;
     if (narch == 0) {
-      gfx_text(g, "Archived habits keep their history and wait here.", x, y, g->theme.dim);
+      y += ui_wrapped_text(u, "Archived habits keep their history and wait here.", x, y, w, g->theme.dim, true) - lh;
       y += lh + 8 * s;
     }
     for (int i = 0; i < a->model.n_habits; i++)
       if (a->model.habits[i].archived) habit_row(a, x, &y, w, i, 1, &act);
     if (narch > 0 && ad_model_board_count(&a->model) >= AD_MAX_BOARD) {
-      gfx_text(g, "The board is full, so archived habits can't be restored yet.", x, y + 4 * s, g->theme.dim);
-      y += lh + 8 * s;
+      y += ui_wrapped_text(u, "The board is full, so archived habits can't be restored yet.", x, y + 4 * s, w, g->theme.dim, true) + 8 * s;
     }
   }
   gfx_clip(g, NULL);
@@ -1068,7 +1185,7 @@ static void corner_buttons_frame(App *a) {
   ui_state *u = &a->ui;
   gfx *g = &a->g;
   int W, H;
-  SDL_GetWindowSizeInPixels(a->win, &W, &H);
+  gfx_view_size(&a->g, &W, &H);
   const float s = g->scale;
   const float bh = 38 * s;
   ad_rect hb = {28 * s, H - 14 * s - bh, ui_button_width(u, "Habits"), bh};
@@ -1100,30 +1217,48 @@ static void fatal_frame(App *a) {
   ui_state *u = &a->ui;
   gfx *g = &a->g;
   int w, h;
-  SDL_GetWindowSizeInPixels(a->win, &w, &h);
-  const float pw = fminf(w - 40 * g->scale, 680 * g->scale);
-  const float pad = 20 * g->scale;
+  gfx_view_size(&a->g, &w, &h);
+  const float s = g->scale;
+  const float pw = fminf(w - 24 * s, 680 * s);
+  const float pad = 20 * s;
   const float th = ui_wrapped_text(u, a->fatal_text, 0, 0, pw - 2 * pad, g->theme.fg, false);
   const float lh = gfx_text_height(g);
-  const float ph = pad * 2 + lh * 2 + th + 40 * g->scale + 36 * g->scale;
-  ad_rect panel = {(w - pw) * 0.5f, fmaxf(20 * g->scale, (h - ph) * 0.5f), pw, ph};
-  ui_panel(u, panel);
-  gfx_text(g, a->fatal_title, panel.x + pad, panel.y + pad, g->theme.fg);
-  ui_wrapped_text(u, a->fatal_text, panel.x + pad, panel.y + pad + lh * 2, pw - 2 * pad, g->theme.fg, true);
+  const float bh = 38 * s;
 
-  float bx = panel.x + pad;
-  const float by = panel.y + ph - pad - 34 * g->scale, bh = 34 * g->scale;
+  /* the buttons: Quit last, the rest in front of it; they wrap onto more lines on a narrow screen */
+  const char *labels[5];
+  int ids[5], n = 0;
   if (a->store.dir[0]) {
-    ad_rect b = {bx, by, ui_button_width(u, "Open data folder"), bh};
-    if (ui_button(u, ID_FATAL_FOLDER, b, "Open data folder", UI_BTN_NORMAL)) open_data_folder(a);
-    bx += b.w + 10 * g->scale;
-    ad_rect c = {bx, by, ui_button_width(u, "Copy file path"), bh};
-    if (ui_button(u, ID_FATAL_COPY, c, "Copy file path", UI_BTN_NORMAL)) copy_data_path(a);
-    bx += c.w + 10 * g->scale;
+#ifdef __ANDROID__
+    labels[n] = "Save a copy"; ids[n++] = ID_FATAL_FOLDER;
+#else
+    labels[n] = "Open data folder"; ids[n++] = ID_FATAL_FOLDER;
+    labels[n] = "Copy file path"; ids[n++] = ID_FATAL_COPY;
+#endif
   }
   if (a->fatal_can_backup) {
-    ad_rect b = {bx, by, ui_button_width(u, "Use the backup"), bh};
-    if (ui_button(u, ID_FATAL_BACKUP, b, "Use the backup", UI_BTN_NORMAL)) {
+    labels[n] = "Use the backup"; ids[n++] = ID_FATAL_BACKUP;
+  }
+  labels[n] = "Quit"; ids[n++] = ID_FATAL_QUIT;
+  Flow f;
+  flow_begin(&f, 0, 0, pw - 2 * pad, bh, 10 * s);
+  for (int i = 0; i < n; i++) flow_next(&f, ui_button_width(u, labels[i]));
+  const float bhh = flow_height(&f);
+
+  const float ph = pad * 2 + lh * 2 + th + 24 * s + bhh;
+  ad_rect panel = {(w - pw) * 0.5f, fmaxf(12 * s, (h - ph) * 0.5f), pw, ph};
+  ui_panel(u, panel);
+  gfx_text_fit(g, a->fatal_title, panel.x + pad, panel.y + pad, pw - 2 * pad, g->theme.fg);
+  ui_wrapped_text(u, a->fatal_text, panel.x + pad, panel.y + pad + lh * 2, pw - 2 * pad, g->theme.fg, true);
+
+  flow_begin(&f, panel.x + pad, panel.y + ph - pad - bhh, pw - 2 * pad, bh, 10 * s);
+  for (int i = 0; i < n; i++) {
+    ad_rect b = flow_next(&f, ui_button_width(u, labels[i]));
+    const bool quit = ids[i] == ID_FATAL_QUIT;
+    if (!ui_button(u, ids[i], b, labels[i], quit ? UI_BTN_PRIMARY : UI_BTN_NORMAL)) continue;
+    if (quit) {
+      a->quit = true;
+    } else if (ids[i] == ID_FATAL_BACKUP) {
       char msg[300];
       ad_open_status st = ad_store_use_backup(&a->store, &a->model, msg, sizeof msg);
       if (st == AD_OPEN_FROM_BACKUP) {
@@ -1131,14 +1266,20 @@ static void fatal_frame(App *a) {
         SDL_snprintf(a->notice, sizeof a->notice, "%s", msg);
         ad_model_set_clock(&a->model, clock_day(a));
         ad_view_center_on(&a->view, a->model.today);
-      } else {
-        SDL_snprintf(a->fatal_text + strlen(a->fatal_text), sizeof a->fatal_text - strlen(a->fatal_text), "\n\n%s", msg);
+        return;
       }
+      SDL_snprintf(a->fatal_text + strlen(a->fatal_text), sizeof a->fatal_text - strlen(a->fatal_text), "\n\n%s", msg);
+    } else if (ids[i] == ID_FATAL_COPY) {
+      copy_data_path(a);
+    } else {
+#ifdef __ANDROID__
+      export_data(a);
+#else
+      open_data_folder(a);
+#endif
     }
-    bx += b.w + 10 * g->scale;
   }
-  ad_rect q = {panel.x + pw - pad - ui_button_width(u, "Quit"), by, ui_button_width(u, "Quit"), bh};
-  if (ui_button(u, ID_FATAL_QUIT, q, "Quit", UI_BTN_PRIMARY) || ui_take_key(u, SDLK_ESCAPE, 0)) a->quit = true;
+  if (ui_take_key(u, SDLK_ESCAPE, 0)) a->quit = true;
   if (!u->focus) u->focus = ID_FATAL_QUIT;
 }
 
@@ -1208,14 +1349,26 @@ static void map_frame(App *a) {
   ui_state *u = &a->ui;
   gfx *g = &a->g;
   int W, H;
-  SDL_GetWindowSizeInPixels(a->win, &W, &H);
-  const float s = g->scale, pad = 18 * s, lh = gfx_text_height(g);
+  gfx_view_size(&a->g, &W, &H);
+  const float s = g->scale;
+  const bool narrow = W < 700 * s;
+  const float pad = (narrow ? 12 : 18) * s, lh = gfx_text_height(g);
+  const float side = (narrow ? 8 : 28) * s;
   /* the map is twice as wide as it is tall; fit it in the window */
-  float mw = fminf(W - 2 * 28 * s - 2 * pad, 1000 * s);
+  float mw = fminf(W - 2 * side - 2 * pad, 1000 * s);
   float avail_h = H - 2 * 28 * s - 2 * pad - lh * 4 - 90 * s;
   if (mw / 2 > avail_h) mw = fmaxf(avail_h * 2, 240 * s);
   const float mh = mw / 2;
-  const float pw = mw + 2 * pad, ph = mh + 2 * pad + lh * 4.2f + 60 * s;
+  const float pw = mw + 2 * pad;
+  const float note_h = ui_wrapped_text(u, "Changing your time zone only affects days from now on. Sealed days stay sealed.", 0, 0, pw - 2 * pad, g->theme.dim, false);
+  /* the four buttons: all on one line if they fit, else they wrap */
+  static const char *const MAP_BTN[4] = {"Previous zone", "Next zone", "Cancel", "Use this time zone"};
+  const float bh = 36 * s;
+  Flow bf;
+  flow_begin(&bf, 0, 0, pw - 2 * pad, bh, 8 * s);
+  for (int i = 0; i < 4; i++) flow_next(&bf, ui_button_width(u, MAP_BTN[i]));
+  const float btn_h = narrow ? flow_height(&bf) : bh;
+  const float ph = pad * 0.7f + lh + 10 * s + mh + 12 * s + lh * 2.2f + note_h + 10 * s + btn_h + pad * 0.8f;
   ad_rect panel = {(W - pw) * 0.5f, fmaxf(10 * s, (H - ph) * 0.5f), pw, ph};
   ui_panel(u, panel);
   gfx_text(g, "Choose your time zone: click the map", panel.x + pad, panel.y + pad * 0.7f, g->theme.fg);
@@ -1325,19 +1478,26 @@ static void map_frame(App *a) {
     gfx_text(g, "Nothing selected yet.", panel.x + pad, y, g->theme.dim);
   }
   y += lh * 1.2f;
-  gfx_text(g, "Changing your time zone only affects days from now on. Sealed days stay sealed.", panel.x + pad, y, g->theme.dim);
+  ui_wrapped_text(u, "Changing your time zone only affects days from now on. Sealed days stay sealed.", panel.x + pad, y, pw - 2 * pad, g->theme.dim, true);
 
   /* buttons */
-  const float bh = 36 * s, by = panel.y + ph - pad * 0.8f - bh;
+  const float by = panel.y + ph - pad * 0.8f - btn_h;
   float bx = panel.x + pad;
   ad_rect pr = {bx, by, ui_button_width(u, "Previous zone"), bh};
-  if (ui_button(u, ID_MAP_PREV, pr, "Previous zone", UI_BTN_NORMAL)) map_step(a, -1);
   bx += pr.w + 8 * s;
   ad_rect nr = {bx, by, ui_button_width(u, "Next zone"), bh};
-  if (ui_button(u, ID_MAP_NEXT, nr, "Next zone", UI_BTN_NORMAL)) map_step(a, 1);
   const float uw = ui_button_width(u, "Use this time zone"), cw = ui_button_width(u, "Cancel");
   ad_rect cr = {panel.x + pw - pad - cw, by, cw, bh};
   ad_rect ur = {cr.x - 8 * s - uw, by, uw, bh};
+  if (narrow) {
+    flow_begin(&bf, panel.x + pad, by, pw - 2 * pad, bh, 8 * s);
+    pr = flow_next(&bf, pr.w);
+    nr = flow_next(&bf, nr.w);
+    cr = flow_next(&bf, cw);
+    ur = flow_next(&bf, uw);
+  }
+  if (ui_button(u, ID_MAP_PREV, pr, "Previous zone", UI_BTN_NORMAL)) map_step(a, -1);
+  if (ui_button(u, ID_MAP_NEXT, nr, "Next zone", UI_BTN_NORMAL)) map_step(a, 1);
   if (ui_button(u, ID_MAP_CANCEL, cr, "Cancel", UI_BTN_NORMAL)) a->map_open = false;
   if (ui_button(u, ID_MAP_USE, ur, "Use this time zone", UI_BTN_PRIMARY | (a->map_sel < 0 ? UI_BTN_DISABLED : 0)) && a->map_sel >= 0) {
     SDL_strlcpy(a->model.settings.timezone, a->zones[a->map_sel].name, sizeof a->model.settings.timezone);
@@ -1357,6 +1517,9 @@ static void map_frame(App *a) {
 
 typedef struct {
   float x, y, w, rh, label_w, cx;
+  float x0;      /* where controls start (and start again after wrapping) */
+  int line;      /* which line of the row the controls are on */
+  bool stacked;  /* a narrow screen: the label has a line of its own, above its controls */
   int id;
 } SRow;
 
@@ -1366,16 +1529,40 @@ static void row_begin(App *a, SRow *r, float x, float y, float w, int id_base, c
   r->y = y;
   r->w = w;
   r->rh = roundf(fmaxf(40 * g->scale, gfx_text_height(g) + 14 * g->scale));
-  r->label_w = fminf(w * 0.34f, 230 * g->scale);
-  r->cx = x + r->label_w;
+  r->stacked = w < 560 * g->scale;
+  r->line = 0;
   r->id = id_base;
+  if (r->stacked) {
+    r->label_w = 0;
+    r->x0 = r->cx = x;
+    if (label[0]) {
+      gfx_text_fit(g, label, x, y + (r->rh - gfx_text_height(g)) * 0.5f, w, g->theme.fg);
+      r->line = 1;
+    }
+    return;
+  }
+  r->label_w = fminf(w * 0.34f, 230 * g->scale);
+  r->x0 = r->cx = x + r->label_w;
   gfx_text_fit(g, label, x, y + (r->rh - gfx_text_height(g)) * 0.5f, r->label_w - 10 * g->scale, g->theme.fg);
+}
+
+/* Where the controls of a row sit vertically, and how tall the whole row has become. */
+static float row_y(const SRow *r) { return r->y + r->line * r->rh; }
+static float row_h(const SRow *r) { return r->rh * (float)(r->line + 1); }
+
+/* Make room for a control `cw` wide: on a new line if it would not fit on this one. */
+static void row_fit(SRow *r, float cw) {
+  if (r->cx > r->x0 + 0.5f && r->cx + cw > r->x + r->w + 0.5f) {
+    r->line++;
+    r->cx = r->x0;
+  }
 }
 
 static bool row_button(App *a, SRow *r, const char *label, int flags) {
   const float bh = roundf(r->rh * 0.8f);
-  ad_rect br = {r->cx, r->y + (r->rh - bh) * 0.5f, ui_button_width(&a->ui, label), bh};
-  if (br.x + br.w > r->x + r->w) { /* does not fit: it stays reachable, clipped by the panel */ }
+  const float bw = ui_button_width(&a->ui, label);
+  row_fit(r, bw);
+  ad_rect br = {r->cx, row_y(r) + (r->rh - bh) * 0.5f, bw, bh};
   r->cx += br.w + 8 * a->g.scale;
   return ui_button(&a->ui, r->id++, br, label, flags);
 }
@@ -1383,7 +1570,7 @@ static bool row_button(App *a, SRow *r, const char *label, int flags) {
 static float row_text(App *a, SRow *r, const char *text, gfx_color c) {
   const float w = r->x + r->w - r->cx;
   const float used = fminf(gfx_text_width(&a->g, text), w);
-  gfx_text_fit(&a->g, text, r->cx, r->y + (r->rh - gfx_text_height(&a->g)) * 0.5f, w, c);
+  gfx_text_fit(&a->g, text, r->cx, row_y(r) + (r->rh - gfx_text_height(&a->g)) * 0.5f, w, c);
   r->cx += used + 10 * a->g.scale;
   return used;
 }
@@ -1426,9 +1613,43 @@ static void SDLCALL font_dialog_done(void *userdata, const char *const *files, i
 }
 
 static void choose_font(App *a) {
+#ifdef __ANDROID__
+  SDL_ShowOpenFileDialog(font_dialog_done, a, a->win, NULL, 0, NULL, false); /* the system picker shows every file */
+#else
   static const SDL_DialogFileFilter filters[] = {{"Font files (.ttf, .otf)", "ttf;otf"}};
   SDL_ShowOpenFileDialog(font_dialog_done, a, a->win, filters, 1, NULL, false);
+#endif
 }
+
+#ifdef __ANDROID__
+/* Your data is in the app's private storage, where no other app or file
+ * manager can reach it. Saving a copy lets you keep it, or read it elsewhere. */
+static void SDLCALL export_dialog_done(void *userdata, const char *const *files, int filter) {
+  App *a = (App *)userdata;
+  if (!files || !files[0]) return; /* cancelled, or no chooser */
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = a->export_event;
+  e.user.data1 = SDL_strdup(files[0]);
+  SDL_PushEvent(&e);
+}
+
+static void export_data(App *a) {
+  SDL_ShowSaveFileDialog(export_dialog_done, a, a->win, NULL, 0, "adderall.md");
+}
+
+static void export_to(App *a, const char *uri) {
+  char *data;
+  size_t len;
+  if (!ad_plat_read_file(a->store.path, &data, &len, NULL)) {
+    SDL_snprintf(a->notice, sizeof a->notice, "Adderall could not read its data file, so no copy was saved.");
+    return;
+  }
+  if (SDL_SaveFile(uri, data, len)) SDL_snprintf(a->notice, sizeof a->notice, "Saved a copy of your data.");
+  else SDL_snprintf(a->notice, sizeof a->notice, "Could not save the copy: %s", SDL_GetError());
+  free(data);
+}
+#endif
 
 static void capture_hotkey(App *a) {
   ui_state *u = &a->ui;
@@ -1487,7 +1708,7 @@ static void settings_frame(App *a) {
   gfx *g = &a->g;
   ad_settings *st = &a->model.settings;
   int W, H;
-  SDL_GetWindowSizeInPixels(a->win, &W, &H);
+  gfx_view_size(&a->g, &W, &H);
   const float s = g->scale, pad = 20 * s, margin = 24 * s;
   const float pw = fminf(W - 2 * margin, 860 * s);
   ad_rect panel = {(W - pw) * 0.5f, margin, pw, H - 2 * margin};
@@ -1511,6 +1732,7 @@ static void settings_frame(App *a) {
   SDL_Rect clip = {(int)view.x + 1, (int)view.y, (int)view.w - 2, (int)view.h - 1};
   gfx_clip(g, &clip);
   if (!a->map_open && u->mouse_in && ad_rect_has(view, u->mx, u->my) && u->wheel_y != 0) a->set_scroll -= u->wheel_y * 56 * s;
+  if (!a->map_open && u->mouse_in && ad_rect_has(view, u->mx, u->my) && u->pan_y != 0) a->set_scroll -= u->pan_y;
   const float max_scroll = fmaxf(0, a->set_content_h + pad - view.h);
   if (a->set_scroll > max_scroll) a->set_scroll = max_scroll;
   if (a->set_scroll < 0) a->set_scroll = 0;
@@ -1532,7 +1754,7 @@ static void settings_frame(App *a) {
     SDL_snprintf(buf, sizeof buf, "%s  (%s)%s", a->tz_name, off, st->timezone[0] ? "" : "  from your computer");
   }
   row_text(a, &r, buf, g->theme.fg);
-  y += r.rh;
+  y += row_h(&r);
   row_begin(a, &r, x, y, w, ID_SET_BASE + 16, "");
   if (row_button(a, &r, "Choose on the map", UI_BTN_NORMAL)) map_open_now(a);
   if (st->timezone[0] && row_button(a, &r, "Follow my computer", UI_BTN_NORMAL)) {
@@ -1541,7 +1763,7 @@ static void settings_frame(App *a) {
     ad_model_set_clock(&a->model, clock_day(a));
     commit(a);
   }
-  y += r.rh;
+  y += row_h(&r);
 
   row_begin(a, &r, x, y, w, ID_SET_BASE + 32, "A new day begins at");
   {
@@ -1552,7 +1774,7 @@ static void settings_frame(App *a) {
     if (row_button(a, &r, "+15 m", st->daystart + 15 > AD_DAYSTART_MAX ? UI_BTN_DISABLED : 0)) st->daystart += 15, settings_changed(a);
     if (row_button(a, &r, "+1 h", st->daystart + 60 > AD_DAYSTART_MAX ? UI_BTN_DISABLED : 0)) st->daystart += 60, settings_changed(a);
   }
-  y += r.rh;
+  y += row_h(&r);
   y += ui_wrapped_text(u, "A night owl can start the day at 04:00. Changing the time zone or this time only affects days from now on: sealed days stay sealed.", x, y, w, g->theme.dim, true) + 4 * s;
 
   /* --- board --- */
@@ -1570,54 +1792,58 @@ static void settings_frame(App *a) {
     layout_view(a);
     scroll_to_day(a, a->model.today, true);
   }
-  y += r.rh;
+  y += row_h(&r);
 
   /* --- look --- */
   section_title(a, x, &y, w, "Look");
   row_begin(a, &r, x, y, w, ID_SET_BASE + 64, "Colors");
   if (row_button(a, &r, "Black on white", !st->dark ? UI_BTN_SELECTED : 0)) st->dark = false, settings_changed(a);
   if (row_button(a, &r, "White on black", st->dark ? UI_BTN_SELECTED : 0)) st->dark = true, settings_changed(a);
-  y += r.rh;
+  y += row_h(&r);
   row_begin(a, &r, x, y, w, ID_SET_BASE + 80, "High contrast");
   if (row_button(a, &r, "Off", !st->high_contrast ? UI_BTN_SELECTED : 0)) st->high_contrast = false, settings_changed(a);
   if (row_button(a, &r, "On", st->high_contrast ? UI_BTN_SELECTED : 0)) st->high_contrast = true, settings_changed(a);
-  y += r.rh;
+  y += row_h(&r);
   row_begin(a, &r, x, y, w, ID_SET_BASE + 96, "Animation");
   if (row_button(a, &r, "On", !st->reduced_motion ? UI_BTN_SELECTED : 0)) st->reduced_motion = false, settings_changed(a);
   if (row_button(a, &r, "Reduced: none", st->reduced_motion ? UI_BTN_SELECTED : 0)) st->reduced_motion = true, settings_changed(a);
-  y += r.rh;
+  y += row_h(&r);
   row_begin(a, &r, x, y, w, ID_SET_BASE + 112, "Interface scale");
   if (row_button(a, &r, "-", st->scale <= 50 ? UI_BTN_DISABLED : 0)) st->scale = st->scale - 10 < 50 ? 50 : st->scale - 10, settings_changed(a);
   SDL_snprintf(buf, sizeof buf, "%d%%", st->scale);
   row_text(a, &r, buf, g->theme.fg);
   if (row_button(a, &r, "+", st->scale >= 300 ? UI_BTN_DISABLED : 0)) st->scale = st->scale + 10 > 300 ? 300 : st->scale + 10, settings_changed(a);
-  y += r.rh;
+  y += row_h(&r);
   row_begin(a, &r, x, y, w, ID_SET_BASE + 128, "Text size");
   if (row_button(a, &r, "-", st->textsize <= 8 ? UI_BTN_DISABLED : 0)) st->textsize--, settings_changed(a);
   SDL_snprintf(buf, sizeof buf, "%d", st->textsize);
   row_text(a, &r, buf, g->theme.fg);
   if (row_button(a, &r, "+", st->textsize >= 48 ? UI_BTN_DISABLED : 0)) st->textsize++, settings_changed(a);
-  y += r.rh;
+  y += row_h(&r);
   row_begin(a, &r, x, y, w, ID_SET_BASE + 144, "Font");
   row_text(a, &r, st->font[0] ? base_name(st->font) : "Inter (built in)", g->theme.fg);
-  y += r.rh;
+  y += row_h(&r);
   row_begin(a, &r, x, y, w, ID_SET_BASE + 160, "");
   if (row_button(a, &r, "Choose a font file", UI_BTN_NORMAL)) choose_font(a);
   if (st->font[0] && row_button(a, &r, "Use the built-in font", UI_BTN_NORMAL)) {
     st->font[0] = 0;
     settings_changed(a);
   }
-  y += r.rh;
+  y += row_h(&r);
 
   /* --- data --- */
   section_title(a, x, &y, w, "Your data");
   row_begin(a, &r, x, y, w, ID_SET_BASE + 176, "Data file");
-  y += r.rh * 0.15f;
+  y += r.rh * ((float)r.line + 0.15f);
   y += ui_wrapped_text(u, a->store.path, x + r.label_w, y, w - r.label_w, g->theme.fg, true) + 6 * s;
   row_begin(a, &r, x, y, w, ID_SET_BASE + 192, "");
   if (row_button(a, &r, "Copy the path", UI_BTN_NORMAL)) copy_data_path(a);
+#ifdef __ANDROID__
+  if (row_button(a, &r, "Save a copy", UI_BTN_NORMAL)) export_data(a);
+#else
   if (row_button(a, &r, "Open the folder", UI_BTN_NORMAL)) open_data_folder(a);
-  y += r.rh;
+#endif
+  y += row_h(&r);
   y += ui_wrapped_text(u, "Everything is in this one Markdown file. Adderall never sends it anywhere.", x, y, w, g->theme.dim, true) + 4 * s;
 
   /* --- hotkeys --- */
@@ -1634,8 +1860,10 @@ static void settings_frame(App *a) {
     ad_binding_format(&b, bs, sizeof bs);
     if (a->capture_action == act) SDL_snprintf(bs, sizeof bs, "...");
     row_text(a, &r, bs, st->hotkey_set[act] ? g->theme.fg : g->theme.dim);
-    r.cx = x + w - (ui_button_width(u, "Change") + ui_button_width(u, "Add a key") + ui_button_width(u, "Reset") + 24 * s);
-    if (r.cx < x + r.label_w + 80 * s) r.cx = x + r.label_w + 80 * s;
+    if (!r.stacked) {
+      r.cx = x + w - (ui_button_width(u, "Change") + ui_button_width(u, "Add a key") + ui_button_width(u, "Reset") + 24 * s);
+      if (r.cx < x + r.label_w + 80 * s) r.cx = x + r.label_w + 80 * s;
+    }
     if (row_button(a, &r, "Change", a->capture_action == act && !a->capture_add ? UI_BTN_SELECTED : 0)) {
       a->capture_action = act;
       a->capture_add = false;
@@ -1651,7 +1879,7 @@ static void settings_frame(App *a) {
       if (a->capture_action == act) a->capture_action = -1;
       commit(a);
     }
-    y += r.rh;
+    y += row_h(&r);
   }
   y += ui_wrapped_text(u, "Tab and Esc are reserved. Moving around the cells uses the arrow keys by default, and everything here works without a mouse except the measure tool.", x, y, w, g->theme.dim, true) + 4 * s;
 
@@ -1681,43 +1909,51 @@ static void first_frame(App *a) {
   ui_state *u = &a->ui;
   gfx *g = &a->g;
   int W, H;
-  SDL_GetWindowSizeInPixels(a->win, &W, &H);
+  gfx_view_size(&a->g, &W, &H);
   const float s = g->scale, pad = 24 * s, lh = gfx_text_height(g);
-  const float pw = fminf(W - 40 * s, 620 * s);
+  const float pw = fminf(W - 24 * s, 620 * s);
   const float fh = 42 * s;
-  const float ph = pad * 2 + lh * 2 + 16 * s + lh * 2 + fh + 22 * s + lh + 8 * s + fh + 6 * s + lh * 1.2f + 14 * s + (lh + 6 * s) * 2 + 34 * s + 18 * s + fh + 20 * s;
-  ad_rect panel = {(W - pw) * 0.5f, fmaxf(16 * s, (H - ph) * 0.5f), pw, ph};
+  /* the panel is as tall as what was drawn last frame; the first frame guesses and draws again */
+  const float ph = fminf(a->first_h > 0 ? a->first_h : 560 * s, H - 24 * s);
+  ad_rect panel = {(W - pw) * 0.5f, fmaxf(12 * s, (H - ph) * 0.5f), pw, ph};
   ui_panel(u, panel);
   const float x = panel.x + pad, w = pw - 2 * pad;
   float y = panel.y + pad;
-  gfx_text(g, "Welcome to Adderall", x, y, g->theme.fg);
+  gfx_text_fit(g, "Welcome to Adderall", x, y, w, g->theme.fg);
   y += lh * 1.4f;
   y += ui_wrapped_text(u, "A grid of squares is not going to change your life. But it is a start.", x, y, w, g->theme.dim, true) + 14 * s;
 
-  gfx_text(g, "Your first habit (or skip, and start with an empty board):", x, y, g->theme.fg);
-  y += lh + 6 * s;
+  y += ui_wrapped_text(u, "Your first habit (or skip, and start with an empty board):", x, y, w, g->theme.fg, true) + 6 * s;
   ad_rect fr = {x, y, w, fh};
   const int fres = ui_text_field(u, ID_FIRST_NAME, fr, a->first_name, sizeof a->first_name, AD_NAME_MAX_CHARS, "For example: Drink water");
   y += fh + 6 * s;
-  if (a->popup_msg[0]) gfx_text(g, a->popup_msg, x, y, g->theme.fg);
-  y += lh + 12 * s;
+  if (a->popup_msg[0]) y += ui_wrapped_text(u, a->popup_msg, x, y, w, g->theme.fg, true);
+  y += 12 * s;
 
-  gfx_text(g, "How should your board be laid out? (You can change it later.)", x, y, g->theme.fg);
-  y += lh + 6 * s;
-  const float lw = (w - 10 * s) / 2;
-  ad_rect l1 = {x, y, lw, fh}, l2 = {x + lw + 10 * s, y, lw, fh};
-  if (ui_button(u, ID_FIRST_HORIZ, l1, "Horizontal: a line to the right", a->first_layout == AD_LAYOUT_HORIZONTAL ? UI_BTN_SELECTED : 0)) a->first_layout = AD_LAYOUT_HORIZONTAL;
-  if (ui_button(u, ID_FIRST_VERT, l2, "Vertical: wraps downward", a->first_layout == AD_LAYOUT_VERTICAL ? UI_BTN_SELECTED : 0)) a->first_layout = AD_LAYOUT_VERTICAL;
-  y += fh + 14 * s;
-  gfx_text(g, "Already been at it? Say when it started and you can fill in the past next:", x, y, g->theme.fg);
-  y += lh + 6 * s;
+  y += ui_wrapped_text(u, "How should your board be laid out? (You can change it later.)", x, y, w, g->theme.fg, true) + 6 * s;
+  {
+    /* side by side if they fit, else one above the other */
+    const char *t1 = "Horizontal: a line to the right", *t2 = "Vertical: wraps downward";
+    const bool side = w >= 520 * s;
+    const float lw = side ? (w - 10 * s) / 2 : w;
+    ad_rect l1 = {x, y, lw, fh}, l2 = side ? (ad_rect){x + lw + 10 * s, y, lw, fh} : (ad_rect){x, y + fh + 8 * s, lw, fh};
+    if (ui_button(u, ID_FIRST_HORIZ, l1, t1, a->first_layout == AD_LAYOUT_HORIZONTAL ? UI_BTN_SELECTED : 0)) a->first_layout = AD_LAYOUT_HORIZONTAL;
+    if (ui_button(u, ID_FIRST_VERT, l2, t2, a->first_layout == AD_LAYOUT_VERTICAL ? UI_BTN_SELECTED : 0)) a->first_layout = AD_LAYOUT_VERTICAL;
+    y += (side ? fh : 2 * fh + 8 * s) + 14 * s;
+  }
+  y += ui_wrapped_text(u, "Already been at it? Say when it started and you can fill in the past next:", x, y, w, g->theme.fg, true) + 6 * s;
   y += back_row(a, x, y, w, &a->first_back, 1) + 18 * s;
 
   const float sw = ui_button_width(u, "Start"), kw = ui_button_width(u, "Skip");
   ad_rect start = {x + w - sw, y, sw, fh}, skip = {x + w - sw - 10 * s - kw, y, kw, fh};
   bool go = ui_button(u, ID_FIRST_START, start, "Start", UI_BTN_PRIMARY) || fres == 1;
   const bool skipped = ui_button(u, ID_FIRST_SKIP, skip, "Skip", UI_BTN_NORMAL);
-  if (!u->focus) u->focus = ID_FIRST_NAME;
+  y += fh + pad;
+  if (fabsf((y - panel.y) - a->first_h) > 1.0f) {
+    a->first_h = y - panel.y;
+    a->redraw = true;
+  }
+  if (!u->focus && !a->use_fingers) u->focus = ID_FIRST_NAME; /* on a phone, the keyboard waits until the field is tapped */
   if (go && !a->first_name[0]) {
     SDL_strlcpy(a->popup_msg, "Type a name, or choose Skip.", sizeof a->popup_msg);
     go = false;
@@ -1870,6 +2106,75 @@ static void queue_key(ui_state *u, const SDL_KeyboardEvent *k) {
   if (u->nkeys < UI_MAX_KEYS) u->keys[u->nkeys++] = (ui_key){k->key, k->mod, k->repeat, false};
 }
 
+/* A finger landed on a cell that a press can start a gesture on? */
+static bool touch_on_cell(App *a, float x, float y) {
+  if (a->screen != SCREEN_BOARD || a->modal || ad_rect_has(a->banner_rect, x, y)) return false;
+  int bh[AD_MAX_BOARD], row;
+  ad_day day;
+  const int nb = board_habits(a, bh);
+  if (!ad_view_hit_cell(&a->view, x, y, &row, &day) || row >= nb) return false;
+  return day >= a->model.habits[bh[row]].start;
+}
+
+/* Fingers become the clicks, scrolling and wheel the rest of the program knows. */
+static void finger_event(App *a, const SDL_Event *e) {
+  ui_state *u = &a->ui;
+  int W, H;
+  SDL_GetWindowSizeInPixels(a->win, &W, &H);
+  const float x = e->tfinger.x * (float)W - (float)a->g.vx, y = e->tfinger.y * (float)H - (float)a->g.vy;
+  const int64_t id = (int64_t)e->tfinger.fingerID;
+  ad_touch_out o;
+  memset(&o, 0, sizeof o);
+  a->touch.slop = 10 * a->g.scale;
+  switch (e->type) {
+    case SDL_EVENT_FINGER_DOWN: ad_touch_down(&a->touch, id, x, y, SDL_GetTicks(), touch_on_cell(a, x, y), &o); break;
+    case SDL_EVENT_FINGER_MOTION: ad_touch_move(&a->touch, id, x, y, &o); break;
+    case SDL_EVENT_FINGER_UP: ad_touch_up(&a->touch, id, false, &o); break;
+    default: ad_touch_up(&a->touch, id, true, &o); break;
+  }
+  u->touch = true;
+  if (o.has_pointer) {
+    u->mx = o.x;
+    u->my = o.y;
+    u->mouse_in = true;
+    u->mouse_moved = true;
+  }
+  u->pan_x += o.pan_x;
+  u->pan_y += o.pan_y;
+  if (o.cancel) {
+    a->drag_active = false;
+    a->dragged = false;
+    u->lpress = u->ldown = false;
+  }
+  if (o.press) u->lpress = u->ldown = true;
+  if (o.release) {
+    u->lrelease = true;
+    u->ldown = false;
+  }
+  if (o.drop_pointer) u->drop_pointer = true;
+  a->redraw = true;
+}
+
+#ifdef __ANDROID__
+/* The system back button: close what is open, else leave the app. */
+static void back_pressed(App *a) {
+  ui_state *u = &a->ui;
+  if (a->screen != SCREEN_BOARD) {
+    SDL_SendAndroidBackButton();
+    return;
+  }
+  if (a->notice[0]) {
+    a->notice[0] = 0;
+    return;
+  }
+  if (a->popup_open || a->settings_open || a->map_open || u->focus != 0 || a->capture_action >= 0) {
+    if (u->nkeys < UI_MAX_KEYS) u->keys[u->nkeys++] = (ui_key){SDLK_ESCAPE, 0, false, false};
+    return;
+  }
+  SDL_SendAndroidBackButton();
+}
+#endif
+
 static void handle_event(App *a, const SDL_Event *e) {
   ui_state *u = &a->ui;
   const float d = a->g.density;
@@ -1877,15 +2182,17 @@ static void handle_event(App *a, const SDL_Event *e) {
     case SDL_EVENT_QUIT: a->quit = true; break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: u->mouse_in = false; break;
     case SDL_EVENT_MOUSE_MOTION:
-      u->mx = e->motion.x * d;
-      u->my = e->motion.y * d;
+      u->mx = e->motion.x * d - a->g.vx;
+      u->my = e->motion.y * d - a->g.vy;
       u->mouse_in = true;
       u->mouse_moved = true;
+      u->touch = false;
       break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-      u->mx = e->button.x * d;
-      u->my = e->button.y * d;
+      u->mx = e->button.x * d - a->g.vx;
+      u->my = e->button.y * d - a->g.vy;
       u->mouse_in = true;
+      u->touch = false;
       if (e->button.button == SDL_BUTTON_LEFT) u->lpress = u->ldown = true;
       if (e->button.button == SDL_BUTTON_RIGHT) u->rpress = u->rdown = true;
       break;
@@ -1909,7 +2216,33 @@ static void handle_event(App *a, const SDL_Event *e) {
       u->wheel_y += dy;
       break;
     }
-    case SDL_EVENT_KEY_DOWN: queue_key(u, &e->key); break;
+    case SDL_EVENT_KEY_DOWN:
+#ifdef __ANDROID__
+      if (e->key.key == SDLK_AC_BACK) {
+        back_pressed(a);
+        break;
+      }
+#endif
+      queue_key(u, &e->key);
+      break;
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+      if (a->use_fingers && e->tfinger.touchID != SDL_MOUSE_TOUCHID) finger_event(a, e);
+      break;
+    case SDL_EVENT_RENDER_DEVICE_RESET:
+    case SDL_EVENT_RENDER_TARGETS_RESET:
+      /* the graphics were lost (a phone does this when the app is put away): draw everything again */
+      gfx_clear_caches(&a->g);
+      map_free_textures(a);
+      a->redraw = true;
+      break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+    case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
+    case SDL_EVENT_WINDOW_RESIZED:
+      a->redraw = true;
+      break;
     case SDL_EVENT_USER:
     default:
       if (a->font_event && e->type == a->font_event) {
@@ -1917,6 +2250,19 @@ static void handle_event(App *a, const SDL_Event *e) {
           SDL_snprintf(a->notice, sizeof a->notice, "The file chooser could not be opened on this system.");
         } else if (e->user.data1) {
           char *path = (char *)e->user.data1;
+#ifdef __ANDROID__
+          char local[AD_PATH_MAX];
+          if (strncmp(path, "content://", 10) == 0) {
+            /* the system picker gives a temporary address, not a path: keep our own copy */
+            if (!android_import_font(path, a->store.dir, local, sizeof local)) {
+              SDL_snprintf(a->notice, sizeof a->notice, "Could not read that font file.");
+              SDL_free(path);
+              break;
+            }
+            SDL_free(path);
+            path = SDL_strdup(local);
+          }
+#endif
           if (strlen(path) >= sizeof a->model.settings.font) {
             SDL_snprintf(a->notice, sizeof a->notice, "That file path is too long.");
           } else {
@@ -1925,14 +2271,26 @@ static void handle_event(App *a, const SDL_Event *e) {
             SDL_strlcpy(a->model.settings.font, path, sizeof a->model.settings.font);
             apply_settings(a);
             /* apply_settings falls back to the built-in font and says why when the file is no good */
-            if (strcmp(a->g.font_path, path) != 0) {
+            const bool rejected = strcmp(a->g.font_path, path) != 0;
+            if (rejected) {
               SDL_strlcpy(a->model.settings.font, old, sizeof a->model.settings.font);
               apply_settings(a);
             }
             commit(a);
+#ifdef __ANDROID__
+            /* our own copies of picked fonts live in the data folder: drop the one no longer used */
+            const size_t dl = strlen(a->store.dir);
+            if (rejected && strncmp(path, a->store.dir, dl) == 0) ad_plat_remove(path);
+            else if (!rejected && strcmp(old, path) != 0 && strncmp(old, a->store.dir, dl) == 0) ad_plat_remove(old);
+#endif
           }
           SDL_free(path);
         }
+      } else if (a->export_event && e->type == a->export_event && e->user.data1) {
+#ifdef __ANDROID__
+        export_to(a, (const char *)e->user.data1);
+#endif
+        SDL_free(e->user.data1);
       }
       break;
     case SDL_EVENT_TEXT_INPUT: SDL_strlcat(u->text, e->text.text, sizeof u->text); break;
@@ -1954,6 +2312,18 @@ int app_run(int argc, char **argv) {
   }
   if (data_dir && !data_dir[0]) data_dir = NULL;
 
+#ifdef __ANDROID__
+  /* A phone: fingers are handled by touch.c (so SDL must not also pretend they are a mouse), and the back button
+   * is ours to answer. The data lives in the app's own private folder. */
+  a.use_fingers = true;
+  SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+  SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+  SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+  static char android_dir[AD_PATH_MAX];
+  if (!data_dir && android_data_dir(android_dir, sizeof android_dir)) data_dir = android_dir;
+#endif
+  ad_touch_init(&a.touch, 10);
+
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     fprintf(stderr, "Adderall: could not start SDL: %s\n", SDL_GetError());
     return 1;
@@ -1969,7 +2339,9 @@ int app_run(int argc, char **argv) {
     SDL_Quit();
     return 1;
   }
+#ifndef __ANDROID__
   SDL_SetWindowMinimumSize(a.win, 480, 320);
+#endif
   SDL_SetRenderVSync(a.ren, 1);
   gfx_init(&a.g, a.win, a.ren);
   a.ui.g = &a.g;
@@ -2001,9 +2373,14 @@ int app_run(int argc, char **argv) {
   a.capture_action = -1;
   a.map_sel = -1;
   a.map_hl_q = -9999;
-  a.font_event = SDL_RegisterEvents(1);
+  a.font_event = SDL_RegisterEvents(2);
+  a.export_event = a.font_event ? a.font_event + 1 : 0;
   apply_settings(&a);
+#ifdef __ANDROID__
+  a.first_layout = AD_LAYOUT_VERTICAL; /* a tall, narrow screen suits lines that wrap downward */
+#else
   a.first_layout = AD_LAYOUT_HORIZONTAL;
+#endif
   switch (st) {
     case AD_OPEN_OK: break;
     case AD_OPEN_FRESH: a.screen = SCREEN_FIRST; break;
@@ -2014,6 +2391,10 @@ int app_run(int argc, char **argv) {
       char why[300], text[1200];
       ad_parse_error_describe(&perr, why, sizeof why);
       if (msg[0]) SDL_snprintf(text, sizeof text, "%s\n\n%s", msg, why);
+#ifdef __ANDROID__
+      else if (perr.status == AD_PARSE_LINE)
+        SDL_snprintf(text, sizeof text, "Adderall can't read line %d of your data file, so it has left the file exactly as it is.\n\n    %s\n\nProblem: %s.\n\nYou can save a copy of the file to look at on a computer, or use the backup if there is one.", perr.line, perr.text, perr.message);
+#endif
       else if (perr.status == AD_PARSE_LINE)
         SDL_snprintf(text, sizeof text, "Adderall can't read line %d of your data file, so it has left the file exactly as it is.\n\n    %s\n\nProblem: %s.\n\nFix that line in a text editor, or move the file away, then start Adderall again.", perr.line, perr.text, perr.message);
       else SDL_snprintf(text, sizeof text, "%s\n\nYour data file has been left exactly as it is.", why);
@@ -2036,7 +2417,9 @@ int app_run(int argc, char **argv) {
   } else {
     while (!a.quit) {
       SDL_Event e;
-      if (SDL_WaitEventTimeout(&e, a.anim_on ? 8 : 500)) {
+      const Uint64 now = SDL_GetTicks();
+      const int wait = a.anim_on ? 8 : (ad_touch_active(&a.touch) ? 30 : (a.tip_until > now ? 100 : 500));
+      if (SDL_WaitEventTimeout(&e, wait)) {
         do handle_event(&a, &e);
         while (SDL_PollEvent(&e));
       }

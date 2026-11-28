@@ -191,6 +191,9 @@ void ad_plat_unlock(ad_lock *l) {
 
 #else
 /* ======================================================================== */
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -328,6 +331,14 @@ bool ad_plat_system_tz_name(char *out, size_t cap) {
       return true;
     }
   }
+#ifdef __ANDROID__
+  /* Android keeps the zone's name in a system property, not in /etc. */
+  char prop[PROP_VALUE_MAX] = "";
+  if (__system_property_get("persist.sys.timezone", prop) > 0 && prop[0]) {
+    snprintf(out, cap, "%s", prop);
+    return true;
+  }
+#endif
   char link[AD_PATH_MAX];
   const ssize_t n = readlink("/etc/localtime", link, sizeof link - 1);
   if (n > 0) {

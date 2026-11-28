@@ -25,6 +25,9 @@ typedef struct {
   bool mouse_in;
   bool lpress, rpress, lrelease, rrelease, ldown, rdown;
   float wheel_x, wheel_y;
+  float pan_x, pan_y;  /* a finger dragged this far (pixels) to scroll */
+  bool touch;          /* the pointer is a finger: no hover, no right button */
+  bool drop_pointer;   /* forget the pointer position at the end of this frame */
   ui_key keys[UI_MAX_KEYS];
   int nkeys;
   char text[256];

@@ -37,15 +37,19 @@ void gfx_set_theme(gfx *g, bool dark, bool high_contrast) {
   g->theme = t;
 }
 
+static void update_view(gfx *g);
+
 bool gfx_init(gfx *g, SDL_Window *win, SDL_Renderer *ren) {
   memset(g, 0, sizeof *g);
   g->win = win;
   g->ren = ren;
   g->ui_scale = 1.0f;
+  g->content_scale = 1.0f;
   g->text_size = 16;
   g->text_factor = 1.0f;
   gfx_set_theme(g, false, false);
   gfx_refresh_scale(g);
+  update_view(g);
   SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
   return true;
 }
@@ -80,7 +84,13 @@ void gfx_refresh_scale(gfx *g) {
   float d = SDL_GetWindowPixelDensity(g->win);
   if (d <= 0) d = 1.0f;
   g->density = d;
-  const float s = d * g->ui_scale;
+#ifdef __ANDROID__
+  /* Android windows are in real pixels (density 1), so the screen's own density
+   * is what makes cells a comfortable size for a finger. */
+  const float cs = SDL_GetWindowDisplayScale(g->win);
+  g->content_scale = cs > 0 ? cs : 1.0f;
+#endif
+  const float s = d * g->content_scale * g->ui_scale;
   if (fabsf(s - g->scale) > 0.001f) {
     g->scale = s;
     gfx_clear_caches(g);
@@ -131,9 +141,44 @@ void gfx_text_scale(gfx *g, float factor) {
   apply_font_size(g);
 }
 
+void gfx_view_size(const gfx *g, int *w, int *h) {
+  if (w) *w = g->vw;
+  if (h) *h = g->vh;
+}
+
+/* Work out where to draw. On a phone that is the safe area, so nothing hides
+ * under a notch, the status bar or the gesture bar; the background still
+ * covers the whole window, because clearing ignores the viewport. */
+static void update_view(gfx *g) {
+  int w = 0, h = 0;
+  SDL_GetWindowSizeInPixels(g->win, &w, &h);
+  SDL_Rect r = {0, 0, w, h};
+#ifdef __ANDROID__
+  SDL_Rect sa;
+  if (SDL_GetWindowSafeArea(g->win, &sa) && sa.w > 0 && sa.h > 0) {
+    const float d = g->density > 0 ? g->density : 1.0f;
+    r.x = (int)lroundf(sa.x * d);
+    r.y = (int)lroundf(sa.y * d);
+    r.w = (int)lroundf(sa.w * d);
+    r.h = (int)lroundf(sa.h * d);
+    if (r.x < 0) r.x = 0;
+    if (r.y < 0) r.y = 0;
+    if (r.x + r.w > w) r.w = w - r.x;
+    if (r.y + r.h > h) r.h = h - r.y;
+  }
+#endif
+  g->vx = r.x;
+  g->vy = r.y;
+  g->vw = r.w;
+  g->vh = r.h;
+  if (r.x == 0 && r.y == 0 && r.w == w && r.h == h) SDL_SetRenderViewport(g->ren, NULL);
+  else SDL_SetRenderViewport(g->ren, &r);
+}
+
 void gfx_begin_frame(gfx *g) {
+  update_view(g);
   gfx_set_color(g, g->theme.bg);
-  SDL_RenderClear(g->ren);
+  SDL_RenderClear(g->ren); /* clears the whole window, whatever the viewport */
 }
 
 void gfx_end_frame(gfx *g) { SDL_RenderPresent(g->ren); }

@@ -39,6 +39,11 @@ void ui_end_frame(ui_state *u) {
   u->lpress = u->rpress = u->lrelease = u->rrelease = false;
   u->wheel_x = u->wheel_y = 0;
   u->mouse_moved = false;
+  u->pan_x = u->pan_y = 0;
+  if (u->drop_pointer) {
+    u->mouse_in = false; /* a finger was lifted: there is nothing to hover over any more */
+    u->drop_pointer = false;
+  }
 }
 
 bool ui_take_key(ui_state *u, SDL_Keycode key, SDL_Keymod required_mods) {
@@ -175,7 +180,7 @@ void ui_tooltip(ui_state *u, const char *line1, const char *line2, float x, floa
     h += lh;
   }
   int ww, wh;
-  SDL_GetWindowSizeInPixels(g->win, &ww, &wh);
+  gfx_view_size(g, &ww, &wh);
   float tx = x + 14 * g->scale, ty = y + 18 * g->scale;
   if (tx + w + pad * 2 > ww) tx = ww - w - pad * 2 - 2;
   if (ty + h > wh) ty = y - h - 8 * g->scale;

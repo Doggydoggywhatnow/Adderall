@@ -32,6 +32,7 @@ add_library(adderall_core STATIC
   src/platform.c
   src/tz.c
   src/store.c
+  src/touch.c
 )
 target_include_directories(adderall_core PUBLIC include)
 if(UNIX)

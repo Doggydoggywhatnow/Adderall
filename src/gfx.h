@@ -53,8 +53,11 @@ typedef struct {
   SDL_Renderer *ren;
   TTF_Font *font;
   float density;        /* window pixel density (HiDPI) */
+  float content_scale;  /* Android: the screen's own density (dp -> pixels); 1.0 elsewhere */
   float ui_scale;       /* the user's interface scale, 1.0 = 100% */
-  float scale;          /* density * ui_scale */
+  float scale;          /* density * content_scale * ui_scale */
+  int vx, vy, vw, vh;   /* the part of the window drawn into, in pixels: the whole window, or the
+                         * safe area on phones (clear of notches and system bars) */
   int text_size;        /* the user's text size, in points at 100% */
   float text_factor;    /* temporary enlargement (the measure tooltip), 1.0 normally */
   bool dark, high_contrast;
@@ -84,6 +87,10 @@ void gfx_clear_caches(gfx *g);
 
 /* Draw text bigger (or back at 1.0) until changed again. */
 void gfx_text_scale(gfx *g, float factor);
+
+/* Size of the drawable area. Everything is drawn and hit-tested relative to
+ * its top-left corner. */
+void gfx_view_size(const gfx *g, int *w, int *h);
 
 void gfx_begin_frame(gfx *g);
 void gfx_end_frame(gfx *g);
