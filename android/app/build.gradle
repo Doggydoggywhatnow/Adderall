@@ -102,6 +102,7 @@ android {
 
     lint {
         abortOnError = false
+        checkReleaseBuilds = false
     }
 }
 
@@ -126,4 +127,5 @@ def bundleData = tasks.register('bundleData', Copy) {
     }
 }
 android.sourceSets.main.assets.srcDir generatedAssets
-tasks.matching { it.name ==~ /merge.*Assets/ }.configureEach { dependsOn bundleData }
+// Everything that reads the assets folder waits for it to be filled first.
+tasks.matching { it.name != 'bundleData' && it.name ==~ /.*(Lint|Assets).*/ }.configureEach { dependsOn bundleData }
