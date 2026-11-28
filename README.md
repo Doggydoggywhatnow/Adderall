@@ -26,6 +26,7 @@ Adderall is a graphical habit tracker written in C. It shows your habits as line
 - [How it works](#how-it-works)
 - [Saving your data](#saving-your-data)
 - [Download (Linux AppImage)](#download-linux-appimage)
+- [Android](#android)
 - [Building from source](#building-from-source)
 - [Usage](#usage)
 - [Configuration](#configuration)
@@ -74,7 +75,7 @@ Adderall is a joke about how people think taking Adderall will change their life
 - **Everything in one Markdown file,** saved crash-safe
 - Minimalist, black-and-white interface
 - Progress summaries *(planned)*
-- Runs on Windows, macOS, and Linux, on Wayland or X11
+- Runs on Windows, macOS, and Linux, on Wayland or X11, and on **Android phones** (a single `.apk`, on the `android` branch)
 - Lightweight, written in C
 - Fully local: no network features, accounts, or telemetry
 
@@ -182,7 +183,7 @@ A few details, so the numbers never surprise you:
 
 For example, grab 14 days and it might tell you: 14 cells, 10 filled, 2 skipped, 2 empty, longest streak 6, 71% filled.
 
-You pick the cells, so you decide what counts as a streak: this month, the last week, or just the stretch you felt good about. The results appear in a **large tooltip near your cursor** while you drag, and go away when you let go. The measure tool needs a mouse.
+You pick the cells, so you decide what counts as a streak: this month, the last week, or just the stretch you felt good about. The results appear in a **large tooltip near your cursor** while you drag, and go away when you let go. The measure tool needs a mouse, or on a phone a finger (see [Android](#android)).
 
 ## Time zones and new days
 
@@ -218,11 +219,13 @@ The decisions behind the screens, for anyone poking at the code:
 - **First launch.** A small welcome: name a first habit (or skip) and pick the layout.
 - **Messages** (a damaged file that was recovered, a failed save, a copied path) appear in a bar at the top and stay until dismissed. A failed save keeps its bar, with a *Retry* button, until a save works.
 - **Animation.** The only motion is a short slide when the board scrolls to today or to the keyboard's cell. Settings → Animation turns it off.
+- **Touch (Android).** A tap fills a cell when the finger lifts. A long press, about half a second without moving, skips it, since a finger has no right button. Dragging a finger across cells measures them and never changes one. Scrolling is a drag on the dates or the symbol column, or two fingers anywhere on the board (and in the pop-ups, a drag on the list). A tap on a symbol or a cell shows its tooltip for a moment, because a finger can't hover. Nothing happens on touch-down except on a cell, so swiping across a button never presses it.
+- **Phones.** Everything is drawn inside the safe area, clear of the camera cut-out and the system bars, at a size set by the screen's own density. On a narrow screen, rows of buttons wrap onto more lines and the pop-ups use the full width; the first-launch layout defaults to vertical. The system back button closes whatever is open, then leaves the app.
 - **Keyboard.** Everything except the measure tool works without a mouse: `Tab` and `Shift+Tab` move between buttons, `Enter` or `Space` press them, `Esc` closes pop-ups.
 
 ## Platforms
 
-Adderall is available on **Windows**, **Linux**, and **macOS**. On Linux it runs on **Wayland** or **X11**; it isn't tied to any particular display server, compositor, or windowing system.
+Adderall is available on **Windows**, **Linux**, and **macOS**. On Linux it runs on **Wayland** or **X11**; it isn't tied to any particular display server, compositor, or windowing system. On the `android` branch it also runs on **Android phones** (Android 7.0 and newer); see [Android](#android).
 
 Adderall ships as a **separate, dedicated build for each operating system**, rather than a single universal package.
 
@@ -249,8 +252,9 @@ The standard data folder for your operating system *(planned: exact paths may ch
 | Linux | `~/.local/share/adderall/` (or `$XDG_DATA_HOME/adderall/`) |
 | macOS | `~/Library/Application Support/Adderall/` |
 | Windows | `%APPDATA%\Adderall\` |
+| Android | the app's own private folder, `files/adderall/` (no other app can see it) |
 
-In settings you can **copy the path** or **open the folder** in one click. For testing, or to keep a separate copy of your data, `adderall --data-dir <folder>` (or the `ADDERALL_DATA_DIR` environment variable) uses a different folder.
+In settings you can **copy the path** or **open the folder** in one click (on Android, **save a copy** of the file instead). For testing, or to keep a separate copy of your data, `adderall --data-dir <folder>` (or the `ADDERALL_DATA_DIR` environment variable) uses a different folder.
 
 ### The file format
 
@@ -339,6 +343,45 @@ The Linux AppImage for **v0.2.0** (x86-64) is rebuilt by CI on every push to `de
 
 It is built by `.github/workflows/appimage.yml`; the recipe lives in `packaging/appimage/`. Windows and macOS packages are planned.
 
+## Android
+
+The `android` branch is Adderall as an app for Android phones (7.0 and newer), shipped as one `.apk` you install yourself. There is no store, no account and no update check: nothing in the app can reach the network, and the APK asks Android for **no permissions at all**.
+
+| Download | Install |
+| --- | --- |
+| [Adderall-0.2.0-android.apk](https://github.com/Doggydoggywhatnow/Adderall/raw/android/downloads/Adderall-0.2.0-android.apk) | Open it on the phone and allow installing from your browser or file manager when Android asks. |
+
+It is rebuilt by CI on every push to `android` (`.github/workflows/android.yml`) and stored in [`downloads/`](https://github.com/Doggydoggywhatnow/Adderall/tree/android/downloads).
+
+How it differs from the desktop program:
+
+- **Touch instead of mouse.** Tap a cell to fill it, press and hold to skip it, drag across cells to measure them (the numbers appear above your finger). To scroll, drag on the dates or the symbols, or use two fingers anywhere on the board. Nothing fills by dragging, as on the desktop. A tap on a symbol or a cell shows its name or date for a moment.
+- **Your data stays in the app's private storage.** No other app can read or change it, and Android does not back it up to the cloud (`allowBackup` is off). The price is that you can't browse to it with a file manager, so *Settings → Your data → Save a copy* writes a copy of `adderall.md` wherever you choose. Uninstalling the app deletes the data with it.
+- **Updating keeps your data,** as long as the new APK is signed with the same key as the one installed. Builds made by CI with the repository's signing secrets (see below) are; a build signed with a throwaway key is not, and Android will refuse to install it over the old one.
+- **Time zone.** It starts with the phone's time zone, as the desktop does, and the world map and new-day time work the same.
+- **Fonts.** *Choose a font file* opens Android's file picker; the chosen font is copied into the app's folder.
+- **Layout.** New installs start in the vertical layout, which suits a tall screen. Settings changes it.
+- **Hotkeys** still work if a keyboard is attached; they just aren't needed.
+
+### Building the APK
+
+You need JDK 17, the Android SDK (platform 35, build-tools 35.0.0, NDK 28.2.13676358, CMake 3.22.1) and `git`. Gradle downloads SDL 3.4.8 and SDL_ttf 3.2.2 on the first build (the finished app never touches the network).
+
+```bash
+cd android
+./gradlew assembleRelease
+```
+
+The result is `android/app/build/outputs/apk/release/app-release.apk`. Without a key of your own it is signed with the machine's debug key. To sign with your own, create a keystore once and keep it safe, since losing it means nobody can update an installed copy:
+
+```bash
+keytool -genkeypair -v -keystore adderall.jks -alias adderall -keyalg RSA -keysize 4096 -validity 36500
+```
+
+then build with `ADDERALL_KEYSTORE=/path/adderall.jks ADDERALL_KEYSTORE_PASSWORD=... ADDERALL_KEY_ALIAS=adderall ./gradlew assembleRelease`. In CI, add the keystore as the repository secret `ANDROID_KEYSTORE_B64` (`base64 -w0 adderall.jks`), with `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
+
+The program is the same C code as on the desktop (`src/`), built as `libmain.so` through `android/app/jni/CMakeLists.txt`; the only Java is SDL's own glue plus an empty `AdderallActivity`. The bundled font, map and time zone data travel inside the APK and are unpacked once into the app's private folder (`src/android.c`).
+
 ## Building from source
 
 Requirements:
@@ -419,7 +462,7 @@ Defaults, all editable:
 
 ### Accessibility
 
-Adderall aims to be usable by everyone: keyboard navigation for the whole interface (except the measure tool, which needs a mouse), large text and scaling, a high-contrast mode on top of the black-and-white design, cell states that never rely on color alone, and reduced motion. If something gets in your way, please [open an issue](../../issues). Accessibility problems are treated as bugs.
+Adderall aims to be usable by everyone: keyboard navigation for the whole interface (except the measure tool, which needs a mouse or a finger), large text and scaling, a high-contrast mode on top of the black-and-white design, cell states that never rely on color alone, and reduced motion. If something gets in your way, please [open an issue](../../issues). Accessibility problems are treated as bugs.
 
 Things to know: Adderall draws its own interface with SDL3, so it doesn't yet expose itself to screen readers; the line at the bottom of the board that names the focused cell is the closest thing. Native file and folder choosers (for the font) are the system's own.
 
@@ -442,6 +485,7 @@ Things to know: Adderall draws its own interface with SDL3, so it doesn't yet ex
 - [x] Keyboard navigation and accessibility options
 - [ ] Progress summaries (no streak guilt)
 - [x] Windows, Linux (Wayland and X11), and macOS builds
+- [x] Android phones: touch, safe area, a single `.apk` (the `android` branch)
 - [ ] Cell size and spacing options
 
 ## FAQ
@@ -476,7 +520,7 @@ No. It never makes network requests, so it works the same offline as anywhere el
 
 ### What if I change time zones or travel?
 
-Choose your new time zone in settings. Days that are already sealed stay as they are, and new days follow your new zone.
+Choose your new time zone in settings. Days that are already sealed stay as they are, and new days follow your new zone. (The three-day window for fixing a forgotten day follows the latest day Adderall has shown as today, so travelling west doesn't reopen anything.)
 
 ### Will this change my life?
 
@@ -494,6 +538,8 @@ Adderall's own code is under the Unlicense. Everything it uses is public domain 
 | --- | --- | --- |
 | [SDL3](https://libsdl.org) 3.4 | window, input, drawing | zlib |
 | [SDL_ttf](https://github.com/libsdl-org/SDL_ttf) 3.2 | drawing text | zlib |
+| SDL's Android Java glue (`SDLActivity` and friends, fetched with SDL at build time) | starting the C program on Android | zlib |
+| [Android Gradle Plugin](https://developer.android.com/build) 8.7 and the Gradle wrapper | building the APK (build tools only; nothing of them ships in the app) | Apache-2.0 |
 | [FreeType](https://freetype.org) (bundled inside SDL_ttf) | reading font files | FreeType License (BSD-style; we use it under the FTL, not the GPL option) |
 | [Inter](https://rsms.me/inter/) Regular, in `data/fonts` | the default font | SIL Open Font License 1.1 (the license text ships beside it in `data/fonts/Inter-LICENSE.txt`; the font is used unmodified) |
 | [IANA Time Zone Database](https://www.iana.org/time-zones) 2026e, in `data/zoneinfo` | time zones and daylight saving | public domain |

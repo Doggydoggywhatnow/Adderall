@@ -1,0 +1,129 @@
+plugins {
+    id 'com.android.application'
+}
+
+// ---------------------------------------------------------------------------
+// Versions. SDL and SDL_ttf are the same releases the desktop build uses (see
+// ../../CMakeLists.txt). The program's own version is read from there too, so
+// there is one number to change.
+// ---------------------------------------------------------------------------
+def sdlTag = 'release-3.4.8'
+def ttfTag = 'release-3.2.2'
+def rootCMake = file('../../CMakeLists.txt').text
+def versionMatch = (rootCMake =~ /project\(Adderall VERSION (\d+)\.(\d+)\.(\d+)/)
+if (!versionMatch.find()) throw new GradleException('Could not read the version from CMakeLists.txt')
+def vMajor = versionMatch.group(1) as int
+def vMinor = versionMatch.group(2) as int
+def vPatch = versionMatch.group(3) as int
+def adderallVersion = "${vMajor}.${vMinor}.${vPatch}"
+
+// ---------------------------------------------------------------------------
+// SDL's Java glue and C sources are fetched once into build/deps (not kept in
+// this repository). Done while Gradle is configuring, because the Java sources
+// have to exist before anything is compiled.
+// ---------------------------------------------------------------------------
+def depsDir = layout.buildDirectory.dir('deps').get().asFile
+def sdlDir = new File(depsDir, 'SDL')
+def ttfDir = new File(depsDir, 'SDL_ttf')
+
+def fetchDep = { File dir, String url, String tag ->
+    if (new File(dir, 'CMakeLists.txt').exists()) return
+    dir.parentFile.mkdirs()
+    if (dir.exists()) dir.deleteDir()
+    logger.lifecycle("Fetching ${url} (${tag})")
+    def pb = new ProcessBuilder('git', 'clone', '--quiet', '--depth', '1', '--branch', tag,
+            '--recurse-submodules', '--shallow-submodules', url, dir.absolutePath)
+    pb.redirectErrorStream(true)
+    def p = pb.start()
+    def out = p.inputStream.text
+    if (p.waitFor() != 0) {
+        dir.deleteDir()
+        throw new GradleException("git clone of ${url} failed:\n${out}")
+    }
+}
+fetchDep(sdlDir, 'https://github.com/libsdl-org/SDL.git', sdlTag)
+fetchDep(ttfDir, 'https://github.com/libsdl-org/SDL_ttf.git', ttfTag)
+
+android {
+    namespace = 'io.github.doggydoggywhatnow.adderall'
+    compileSdk 35
+    ndkVersion = '28.2.13676358'
+
+    defaultConfig {
+        applicationId = 'io.github.doggydoggywhatnow.adderall'
+        minSdk 24
+        targetSdk 35
+        versionName = adderallVersion
+        versionCode = vMajor * 10000 + vMinor * 100 + vPatch
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_PLATFORM=android-24",
+                        "-DADDERALL_VERSION=${adderallVersion}",
+                        "-DADDERALL_SDL_DIR=${sdlDir.absolutePath}",
+                        "-DADDERALL_TTF_DIR=${ttfDir.absolutePath}"
+                abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'jni/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    sourceSets.main {
+        java.srcDir new File(sdlDir, 'android-project/app/src/main/java')
+    }
+
+    // A release is signed with the key given in the environment. Without one it
+    // is signed with this machine's debug key, which installs fine but cannot be
+    // updated by an APK signed with a different key.
+    signingConfigs {
+        release {
+            def ks = System.getenv('ADDERALL_KEYSTORE')
+            if (ks) {
+                storeFile file(ks)
+                storePassword System.getenv('ADDERALL_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ADDERALL_KEY_ALIAS') ?: 'adderall'
+                keyPassword System.getenv('ADDERALL_KEY_PASSWORD') ?: System.getenv('ADDERALL_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            debuggable false
+            signingConfig System.getenv('ADDERALL_KEYSTORE') ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    lint {
+        abortOnError = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bundled font, map and time zone data go inside the APK as assets, plus a
+// list of them (data/FILES.txt, "path<TAB>size") that the program uses to
+// unpack them once into its own private folder (src/android.c).
+// ---------------------------------------------------------------------------
+def generatedAssets = layout.buildDirectory.dir('generated/assets').get().asFile
+def bundleData = tasks.register('bundleData', Copy) {
+    from(file('../../data')) { into 'data' }
+    into generatedAssets
+    doLast {
+        def root = new File(generatedAssets, 'data')
+        def lines = []
+        root.eachFileRecurse(groovy.io.FileType.FILES) { f ->
+            def rel = root.toPath().relativize(f.toPath()).toString().replace(File.separator, '/')
+            if (rel != 'FILES.txt') lines << "${rel}\t${f.length()}"
+        }
+        lines.sort()
+        new File(root, 'FILES.txt').text = lines.join('\n') + '\n'
+    }
+}
+android.sourceSets.main.assets.srcDir generatedAssets
+tasks.matching { it.name ==~ /merge.*Assets/ }.configureEach { dependsOn bundleData }

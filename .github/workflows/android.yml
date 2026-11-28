@@ -1,0 +1,101 @@
+name: Android
+
+# Builds Adderall-<version>-android.apk, and on the android branch commits it
+# to downloads/ so the README can link to it directly (no GitHub login needed).
+
+on:
+  push:
+    branches: [android]
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install the Android SDK parts
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+
+      # The sorting, sealing and gesture rules do not depend on the phone, so
+      # they are tested here, on the machine, before the APK is built.
+      - name: Test the core
+        run: |
+          cmake -S . -B build-core -G Ninja -DADDERALL_BUILD_APP=OFF
+          cmake --build build-core
+          ctest --test-dir build-core --output-on-failure
+
+      # With the ANDROID_KEYSTORE_B64 secret (and the three passwords/alias) set,
+      # the APK is signed with your own key, so every build can update the
+      # last one. Without it, the build's own debug key is used.
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/adderall.jks"
+            echo "ADDERALL_KEYSTORE=$RUNNER_TEMP/adderall.jks" >> "$GITHUB_ENV"
+            echo "Signing with the configured key."
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret: signing with a throwaway debug key. This APK cannot be installed over one signed with a different key."
+          fi
+
+      - name: Build the APK
+        working-directory: android
+        env:
+          ADDERALL_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ADDERALL_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ADDERALL_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Name the APK
+        run: |
+          VERSION=$(sed -n 's/^project(Adderall VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          cp android/app/build/outputs/apk/release/app-release.apk "Adderall-${VERSION}-android.apk"
+          ls -l Adderall-*-android.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "Adderall-${VERSION}-android.apk" | head -5
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "Adderall-${VERSION}-android.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: Adderall-*-android.apk
+
+  publish:
+    # Pushes by GITHUB_TOKEN do not start new workflow runs.
+    if: github.ref == 'refs/heads/android'
+    needs: apk
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: android
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Commit the APK
+        run: |
+          mkdir -p downloads
+          rm -f downloads/Adderall-*-android.apk
+          cp dist/Adderall-*-android.apk downloads/
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add downloads
+          git diff --cached --quiet || git commit -m "Update APK [skip ci]"
+          git pull --rebase origin android
+          git push origin android

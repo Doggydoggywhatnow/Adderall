@@ -1,3 +1,7 @@
 build/
 *.o
 *.tmp
+.gradle/
+local.properties
+*.jks
+*.keystore

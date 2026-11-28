@@ -35,6 +35,7 @@ If you deviate from the README, update the README in the same change.
 - **One writer at a time:** hold an OS-level lock on the data file (for example `flock` on Unix, `LockFileEx` on Windows) so a second launch tells the user Adderall is already running and exits. Don't use a lock file whose mere existence counts as locked, because a crash would leave it stuck.
 - **Font and text size are user settings.** Ship one bundled, openly licensed, minimalist sans-serif as the default, and let the user pick any `.ttf` or `.otf` file and a text size. Store both in the data file. Record the font's and the text library's licenses in the README (SDL_ttf is zlib licensed; confirm the font's license before bundling).
 - Must run on Windows, Linux (Wayland and X11), and macOS. No display-server-specific code.
+- **Android (the `android` branch only):** also runs on Android phones as a single `.apk` built from `android/` (Gradle + the same C code through CMake). Touch gestures live in `src/touch.c` (tested), Android-only code in `src/android.c` and behind `#ifdef __ANDROID__`; desktop behavior must not change. The APK asks for no permissions (no `INTERNET`). Only ever push to `android` while working there. Everything that fits a mouse and a window must also fit a narrow touch screen (check `--size 411x890` screenshots).
 - Dependencies must be compatible with the Unlicense; prefer public domain or permissive libraries. Do not add GPL code.
 
 ## Workflow
