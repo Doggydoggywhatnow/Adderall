@@ -19,4 +19,8 @@ bool android_resource_root(char *out, size_t cap);
  * only for a short while) into `dir`/fonts, and give back the new path. */
 bool android_import_font(const char *uri, const char *dir, char *out, size_t cap);
 
+/* How tall the on-screen keyboard is right now, in window pixels (0: none, or not known). The Java side measures
+ * it and reports it here; the drawing area is then kept above it. */
+int android_keyboard_height(void);
+
 #endif

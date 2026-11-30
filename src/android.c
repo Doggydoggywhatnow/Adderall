@@ -1,6 +1,7 @@
 #include "android.h"
 
 #include <SDL3/SDL.h>
+#include <jni.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -91,3 +92,16 @@ bool android_import_font(const char *uri, const char *dir, char *out, size_t cap
   SDL_free(data);
   return ok;
 }
+
+/* ---- the on-screen keyboard -------------------------------------------------- */
+
+/* Written by the Android UI thread (AdderallActivity.java), read by the program's own thread. */
+static SDL_AtomicInt keyboard_px;
+
+JNIEXPORT void JNICALL Java_io_github_doggydoggywhatnow_adderall_AdderallActivity_nativeKeyboardHeight(JNIEnv *env, jclass cls, jint pixels) {
+  (void)env;
+  (void)cls;
+  SDL_SetAtomicInt(&keyboard_px, pixels > 0 ? (int)pixels : 0);
+}
+
+int android_keyboard_height(void) { return SDL_GetAtomicInt(&keyboard_px); }

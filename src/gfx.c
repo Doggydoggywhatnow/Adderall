@@ -1,5 +1,9 @@
 #include "gfx.h"
 
+#ifdef __ANDROID__
+#include "android.h"
+#endif
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,8 +91,8 @@ void gfx_refresh_scale(gfx *g) {
 #ifdef __ANDROID__
   /* Android windows are in real pixels (density 1), so the screen's own density
    * is what makes cells a comfortable size for a finger. */
-  const float cs = SDL_GetWindowDisplayScale(g->win);
-  g->content_scale = cs > 0 ? cs : 1.0f;
+  const float cs = SDL_GetWindowDisplayScale(g->win); /* already includes the pixel density */
+  g->content_scale = cs > 0 ? cs / d : 1.0f;
 #endif
   const float s = d * g->content_scale * g->ui_scale;
   if (fabsf(s - g->scale) > 0.001f) {
@@ -165,6 +169,17 @@ static void update_view(gfx *g) {
     if (r.y < 0) r.y = 0;
     if (r.x + r.w > w) r.w = w - r.x;
     if (r.y + r.h > h) r.h = h - r.y;
+  }
+  /* The on-screen keyboard is drawn over the window, so keep everything above it: the pop-ups then sit on
+   * top of the keyboard instead of behind it. Where the height could not be measured, take a typical one. */
+  if (SDL_ScreenKeyboardShown(g->win)) {
+    int kb = android_keyboard_height();
+    if (kb <= 0 && h > w) kb = (int)(h * 0.38f);
+    const int bottom = h - kb;
+    if (kb > 0 && bottom < r.y + r.h) {
+      r.h = bottom - r.y;
+      if (r.h < h / 4) r.h = h / 4; /* never squeeze the page to nothing (a keyboard that fills the screen) */
+    }
   }
 #endif
   g->vx = r.x;

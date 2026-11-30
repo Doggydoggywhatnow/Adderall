@@ -36,6 +36,7 @@ void ui_end_frame(ui_state *u) {
   u->n_prev = u->n_cur;
   u->nkeys = 0;
   u->text[0] = 0;
+  if (!u->want_text) u->editing[0] = 0; /* no text field has the keyboard: nothing is being composed */
   u->lpress = u->rpress = u->lrelease = u->rrelease = false;
   u->wheel_x = u->wheel_y = 0;
   u->mouse_moved = false;
@@ -266,6 +267,7 @@ int ui_text_field(ui_state *u, int id, ad_rect r, char *buf, size_t cap, int max
     u->consumed_click = true;
     u->focus = id;
     u->cursor = (int)strlen(buf);
+    u->reveal_until = SDL_GetTicks() + 1200; /* the keyboard is about to come up over the page */
   }
   int result = 0;
   size_t len = strlen(buf);
@@ -351,28 +353,53 @@ int ui_text_field(ui_state *u, int id, ad_rect r, char *buf, size_t cap, int max
     u->cursor = (int)cur;
   }
 
+  /* a focused field in a scrolling panel keeps itself in view while a keyboard comes up */
+  if (focused && u->use_clip && SDL_GetTicks() < u->reveal_until) {
+    u->want_visible = true;
+    u->want_y0 = r.y;
+    u->want_y1 = r.y + r.h;
+  }
+
   gfx_fill_rect(g, g->theme.bg, r.x, r.y, r.w, r.h);
   gfx_stroke_rect(g, g->theme.fg, r.x, r.y, r.w, r.h, focused ? u->line * 2 : u->line);
   const float pad = 8 * g->scale;
   const float ty = r.y + (r.h - gfx_text_height(g)) * 0.5f;
   SDL_Rect clip = {(int)(r.x + u->line * 2), (int)r.y, (int)(r.w - u->line * 4), (int)r.h};
+  /* Remember the clip of the panel this field sits in, and put it back afterwards. */
+  SDL_Rect outer = {0, 0, 0, 0};
+  const bool had_outer = SDL_RenderClipEnabled(g->ren) && SDL_GetRenderClipRect(g->ren, &outer);
   gfx_clip(g, &clip);
-  if (buf[0]) {
+  /* What is on screen is the text with whatever the keyboard is still composing slipped in at the caret.
+   * Phone keyboards compose a whole word before they commit it, so without this typing would look dead. */
+  const bool composing = focused && u->editing[0];
+  size_t cur = (size_t)u->cursor > len ? len : (size_t)u->cursor;
+  char shown[768];
+  if (composing) SDL_snprintf(shown, sizeof shown, "%.*s%s%s", (int)cur, buf, u->editing, buf + cur);
+  else SDL_strlcpy(shown, buf, sizeof shown);
+  if (shown[0]) {
     /* scroll horizontally so the caret stays visible */
-    char head[512];
-    size_t cur = (size_t)u->cursor > len ? len : (size_t)u->cursor;
-    size_t n = cur < sizeof head - 1 ? cur : sizeof head - 1;
-    memcpy(head, buf, n);
+    char head[768];
+    const size_t caret = cur + (composing ? strlen(u->editing) : 0);
+    size_t n = caret < sizeof head - 1 ? caret : sizeof head - 1;
+    memcpy(head, shown, n);
     head[n] = 0;
     const float cw = gfx_text_width(g, head);
     float off = 0;
     if (cw > r.w - pad * 2 - 2) off = cw - (r.w - pad * 2 - 2);
-    gfx_text(g, buf, r.x + pad - off, ty, g->theme.fg);
+    gfx_text(g, shown, r.x + pad - off, ty, g->theme.fg);
+    if (composing) {
+      char before[768];
+      size_t bn = cur < sizeof before - 1 ? cur : sizeof before - 1;
+      memcpy(before, buf, bn);
+      before[bn] = 0;
+      const float bx = gfx_text_width(g, before);
+      gfx_fill_rect(g, g->theme.fg, r.x + pad - off + bx, ty + gfx_text_height(g) - 1, cw - bx, fmaxf(1.0f, roundf(g->scale)));
+    }
     if (focused) gfx_fill_rect(g, g->theme.fg, r.x + pad - off + cw, ty, fmaxf(1.0f, roundf(g->scale)), gfx_text_height(g));
   } else {
     if (placeholder) gfx_text(g, placeholder, r.x + pad, ty, g->theme.dim);
     if (focused) gfx_fill_rect(g, g->theme.fg, r.x + pad, ty, fmaxf(1.0f, roundf(g->scale)), gfx_text_height(g));
   }
-  gfx_clip(g, NULL);
+  gfx_clip(g, had_outer ? &outer : NULL);
   return result;
 }

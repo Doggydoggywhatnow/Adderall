@@ -31,6 +31,8 @@ typedef struct {
   ui_key keys[UI_MAX_KEYS];
   int nkeys;
   char text[256];
+  char editing[128];   /* text the keyboard is still composing (not yet committed): shown, underlined, in the focused field */
+  uint64_t reveal_until; /* until then, a focused text field scrolls itself into view (a keyboard may be rising) */
   bool mouse_moved;
 
   /* persistent state */

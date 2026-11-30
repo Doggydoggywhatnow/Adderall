@@ -1753,8 +1753,14 @@ static void settings_frame(App *a) {
     ad_tz_format_offset(o, off, sizeof off);
     SDL_snprintf(buf, sizeof buf, "%s  (%s)%s", a->tz_name, off, st->timezone[0] ? "" : "  from your computer");
   }
-  row_text(a, &r, buf, g->theme.fg);
-  y += row_h(&r);
+  if (r.stacked) {
+    /* a long zone name and offset wrap instead of being cut off */
+    y += r.rh * (float)r.line;
+    y += ui_wrapped_text(u, buf, x, y, w, g->theme.fg, true) + 8 * s;
+  } else {
+    row_text(a, &r, buf, g->theme.fg);
+    y += row_h(&r);
+  }
   row_begin(a, &r, x, y, w, ID_SET_BASE + 16, "");
   if (row_button(a, &r, "Choose on the map", UI_BTN_NORMAL)) map_open_now(a);
   if (st->timezone[0] && row_button(a, &r, "Follow my computer", UI_BTN_NORMAL)) {
@@ -2239,6 +2245,11 @@ static void handle_event(App *a, const SDL_Event *e) {
       a->redraw = true;
       break;
     case SDL_EVENT_DID_ENTER_FOREGROUND:
+      /* a phone may have thrown the graphics memory away while the app was put aside: make every picture again */
+      gfx_clear_caches(&a->g);
+      map_free_textures(a);
+      a->redraw = true;
+      break;
     case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
     case SDL_EVENT_WINDOW_RESIZED:
       a->redraw = true;
@@ -2293,7 +2304,16 @@ static void handle_event(App *a, const SDL_Event *e) {
         SDL_free(e->user.data1);
       }
       break;
-    case SDL_EVENT_TEXT_INPUT: SDL_strlcat(u->text, e->text.text, sizeof u->text); break;
+    case SDL_EVENT_TEXT_INPUT:
+      SDL_strlcat(u->text, e->text.text, sizeof u->text);
+      u->editing[0] = 0; /* what was being composed has just been committed */
+      break;
+    case SDL_EVENT_TEXT_EDITING: SDL_strlcpy(u->editing, e->edit.text ? e->edit.text : "", sizeof u->editing); break;
+    case SDL_EVENT_SCREEN_KEYBOARD_SHOWN:
+    case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN:
+      u->reveal_until = SDL_GetTicks() + 1200; /* the page changes size: keep the field in view */
+      a->redraw = true;
+      break;
   }
 }
 
